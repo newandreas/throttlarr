@@ -145,6 +145,12 @@ nearly_done_keys = set()
 previous_rank = {}
 budget_history = []  # [(time, limit)] within THROTTLE_RELEASE_SECONDS
 ramp_state = {'last_ramp_at': 0}
+# Cascade accuracy logging: what each torrent reserved and was limited to last cycle,
+# and samples accumulated for the periodic [CASCADE-5M] summary.
+cascade_previous = {}
+cascade_rollup = {'started_at': None, 'cycles': 0, 'fill': 0.0, 'err_num': 0.0, 'err_den': 0.0,
+                  'capped': 0, 'cap_bound': 0, 'limit_sends': 0, 'cv': []}
+CASCADE_ROLLUP_SECONDS = 5 * 60
 qbt_queue_sync_state = {'order': None, 'at': 0}
 qbt_preferences_state = {'checked_at': 0}
 SAB_PROBE_SAMPLE_COUNT = 4
@@ -878,11 +884,129 @@ def update_speed_history(items, now):
         record['ewma'] = SPEED_EWMA_ALPHA * speed + (1 - SPEED_EWMA_ALPHA) * record['ewma']
         record['samples'] = [(at, value) for at, value in record['samples'] if now - at <= SPEED_PEAK_WINDOW_SECONDS]
         record['samples'].append((now, record['ewma']))
+        record['raw'] = [(at, value) for at, value in record.get('raw', []) if now - at <= SPEED_PEAK_WINDOW_SECONDS]
+        record['raw'].append((now, speed))
         item['smoothed_speed'] = record['ewma']
         item['recent_speed'] = max(value for _, value in record['samples'])
+        item['speed_cv'] = speed_variation([value for _, value in record['raw']])
     for key in list(speed_history):
         if key not in seen:
             del speed_history[key]
+
+
+def speed_variation(speeds):
+    """Coefficient of variation of raw speed samples, or None when not meaningful."""
+    if len(speeds) < 6:
+        return None
+    mean = sum(speeds) / len(speeds)
+    if mean <= 0:
+        return None
+    variance = sum((speed - mean) ** 2 for speed in speeds) / len(speeds)
+    return variance ** 0.5 / mean
+
+
+def reserve_of(item):
+    return max(item.get('smoothed_speed', 0) or 0, item.get('recent_speed', 0) or 0)
+
+
+def cascade_report(managed_items, limits, pool, previous):
+    """Measure last cycle's cascade against this cycle's speeds.
+
+    Returns (summary fields, per-item details, state for next cycle). `est_err` is
+    the summed |actual speed - last reservation| over the summed last reservations;
+    `cap_bound` counts torrents running at 90% or more of last cycle's limit, which
+    may have wanted more.
+    """
+    started = [item for item in managed_items if is_started(item)]
+    used = sum(item.get('current_speed', 0) or 0 for item in started)
+    reserved = sum(reserve_of(item) for item in started)
+    err_num = err_den = 0.0
+    capped = cap_bound = 0
+    details = {}
+    for item in started:
+        key = item_key(item)
+        actual = item.get('current_speed', 0) or 0
+        before = previous.get(key)
+        cap_hit = False
+        if before is not None:
+            err_num += abs(actual - before['reserve'])
+            err_den += before['reserve']
+            if before['limit'] > 0:
+                capped += 1
+                cap_hit = actual >= 0.9 * before['limit']
+                cap_bound += cap_hit
+        details[key] = {'reserve': reserve_of(item), 'cap_hit': cap_hit}
+    state = {
+        item_key(item): {'reserve': reserve_of(item), 'limit': limits.get(item['id'], 0) if item['source'] == 'qbit' else 0}
+        for item in started
+    }
+    top = started[0] if started else None
+    summary = {
+        'pool': pool,
+        'used': used,
+        'reserved': reserved,
+        'started': len(started),
+        'capped': capped,
+        'cap_bound': cap_bound,
+        'err_num': err_num,
+        'err_den': err_den,
+        'top': top,
+        'cv': [item['speed_cv'] for item in started if item.get('speed_cv') is not None],
+    }
+    return summary, details, state
+
+
+def format_rate(value):
+    return 'unlimited' if value == float('inf') else f'{format_speed_limit_bytes(value) if value > 0 else "0"}/s'
+
+
+def log_cascade(summary, limit_sends, now):
+    """Log the per-cycle [CASCADE] line and, every CASCADE_ROLLUP_SECONDS, [CASCADE-5M]."""
+    pool = summary['pool']
+    if not summary['started'] or pool == float('inf'):
+        return
+    fill = summary['used'] / pool if pool > 0 else 0
+    err = summary['err_num'] / summary['err_den'] if summary['err_den'] > 0 else None
+    top = summary['top']
+    top_str = (
+        f"top={top['source']}:{str(top['id'])[:8]} top_speed={format_rate(top.get('current_speed', 0) or 0)} "
+        f"top_recent={format_rate(top.get('recent_speed', 0) or 0)}"
+    )
+    log_message(
+        'INFO',
+        f"[CASCADE] budget={format_rate(pool)} used={format_rate(summary['used'])} fill={fill:.0%} "
+        f"reserved={format_rate(summary['reserved'])} started={summary['started']} capped={summary['capped']} "
+        f"cap_bound={summary['cap_bound']} est_err={'-' if err is None else f'{err:.0%}'} "
+        f"limit_sends={limit_sends} {top_str}",
+    )
+
+    rollup = cascade_rollup
+    if rollup['started_at'] is None:
+        rollup['started_at'] = now
+    rollup['cycles'] += 1
+    rollup['fill'] += fill
+    rollup['err_num'] += summary['err_num']
+    rollup['err_den'] += summary['err_den']
+    rollup['capped'] += summary['capped']
+    rollup['cap_bound'] += summary['cap_bound']
+    rollup['limit_sends'] += limit_sends
+    rollup['cv'].extend(summary['cv'])
+    if now - rollup['started_at'] < CASCADE_ROLLUP_SECONDS:
+        return
+    cycles = rollup['cycles']
+    cvs = sorted(rollup['cv'])
+    median_cv = cvs[len(cvs) // 2] if cvs else None
+    err_avg = rollup['err_num'] / rollup['err_den'] if rollup['err_den'] > 0 else None
+    cap_bound_share = rollup['cap_bound'] / rollup['capped'] if rollup['capped'] else None
+    log_message(
+        'INFO',
+        f"[CASCADE-5M] cycles={cycles} avg_fill={rollup['fill'] / cycles:.0%} "
+        f"est_err={'-' if err_avg is None else f'{err_avg:.0%}'} "
+        f"cap_bound_share={'-' if cap_bound_share is None else f'{cap_bound_share:.0%}'} "
+        f"limit_sends={rollup['limit_sends']} median_speed_cv={'-' if median_cv is None else f'{median_cv:.2f}'}",
+    )
+    rollup.update({'started_at': now, 'cycles': 0, 'fill': 0.0, 'err_num': 0.0, 'err_den': 0.0,
+                   'capped': 0, 'cap_bound': 0, 'limit_sends': 0, 'cv': []})
 
 
 def update_nearly_done(items, current):
@@ -1135,7 +1259,8 @@ def qbt_apply_torrent_limits(items, limits):
     return sum(len(ids) for ids in groups.values())
 
 
-def log_queue_diagnostics(managed_items, all_items, actions, limits):
+def log_queue_diagnostics(managed_items, all_items, actions, limits, details=None):
+    details = details or {}
     for index, item in enumerate(managed_items[:QUEUE_DIAGNOSTIC_MAX_ITEMS], start=1):
         season, episode = item.get('priority', (999, 999))[:2]
         parsed = f"tv:S{season:02}E{episode:02}" if item.get('is_tv') and episode < 999 else (
@@ -1152,13 +1277,21 @@ def log_queue_diagnostics(managed_items, all_items, actions, limits):
             state = 'limit=unlimited' if limit <= 0 else f'limit={format_speed_limit_bytes(limit)}'
         finish = item.get('finish_seconds', float('inf'))
         finish_str = '-' if finish == float('inf') else str(int(finish))
+        detail = details.get(item_key(item))
+        cascade = ''
+        if detail is not None:
+            cv = item.get('speed_cv')
+            cascade = (
+                f" reserve_bytes={int(detail['reserve'])} cap_hit={int(detail['cap_hit'])}"
+                f" speed_cv={'-' if cv is None else f'{cv:.2f}'}"
+            )
         log_message(
             'DEBUG',
             f"[QUEUE] rank={index} source={item.get('source')} id={str(item.get('id', ''))[:8]} "
             f"tier={item.get('queue_tier', '-')} {state} action={actions.get(item.get('id'), '-')} parsed={parsed} "
             f"remaining_bytes={'unknown' if remaining is None else remaining} "
             f"speed_bytes={item.get('current_speed', 0)} recent_bytes={int(item.get('recent_speed', 0) or 0)} "
-            f"finish_s={finish_str}{title}",
+            f"finish_s={finish_str}{cascade}{title}",
         )
     rows_written = min(len(managed_items), QUEUE_DIAGNOSTIC_MAX_ITEMS)
     omitted = max(0, len(managed_items) - rows_written)
@@ -1180,7 +1313,7 @@ def log_queue_diagnostics(managed_items, all_items, actions, limits):
 
 
 def rebalance_downloads():
-    global historical_peak_speed, nearly_done_keys, previous_rank, qbt_known_ids
+    global historical_peak_speed, nearly_done_keys, previous_rank, qbt_known_ids, cascade_previous
 
     # Refresh the Prefetcharr signal before we decide which titles are actually hot.
     update_prefetch_shows()
@@ -1235,6 +1368,9 @@ def rebalance_downloads():
             if item['source'] == 'qbit' and item['id'] in actions:
                 item['is_paused'] = actions[item['id']].startswith('stop-')
         limits = plan_torrent_limits(managed_items, pool)
+        cascade_summary, cascade_details, cascade_previous = cascade_report(
+            managed_items, limits, pool, cascade_previous
+        )
 
         qbt_order = [item['id'] for item in managed_items if item['source'] == 'qbit']
         if (
@@ -1268,7 +1404,7 @@ def rebalance_downloads():
         )
 
         if QUEUE_DIAGNOSTICS:
-            log_queue_diagnostics(managed_items, all_items, actions, limits)
+            log_queue_diagnostics(managed_items, all_items, actions, limits, cascade_details)
 
         sab_active = any(
             item['state'] == 'downloading' and not item['is_paused'] for item in sab_items
@@ -1291,7 +1427,8 @@ def rebalance_downloads():
             qbt_limit_override=qbt_limit_override,
         )
         qbt_apply_actions(managed_items, actions, now)
-        qbt_apply_torrent_limits(managed_items, limits)
+        limit_sends = qbt_apply_torrent_limits(managed_items, limits)
+        log_cascade(cascade_summary, limit_sends, now)
 
 
 # Publicly exposed throttle state for the rest of the app. The logic intentionally refuses to

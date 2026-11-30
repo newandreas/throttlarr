@@ -149,6 +149,26 @@ reproduce the behavior, then collect recent logs with:
 docker compose logs --since 15m throttlarr
 ```
 
+To judge how well the bandwidth cascade estimates torrent speeds, read the
+title-free `[CASCADE]` line (each rebalance) and `[CASCADE-5M]` summary:
+
+* `fill`: share of the budget actually used. Low fill while torrents are held
+  means the ramp is too slow; low fill with everything started means the
+  torrents can't go faster.
+* `est_err`: how far each torrent's speed this cycle was from what it reserved
+  last cycle (summed absolute difference over summed reservations). High values
+  mean speeds are too jumpy for the reservations to be meaningful.
+* `cap_bound` / `cap_bound_share`: torrents running at 90% or more of their
+  per-torrent limit, which may have wanted more. A high share means lower-ranked
+  torrents are being squeezed while the budget is not full.
+* `median_speed_cv`: typical per-torrent speed variation (standard deviation
+  over mean, 10-minute window).
+* `top_speed` / `top_recent`: whether the top-ranked download is getting what
+  it recently could.
+
+With `QUEUE_DIAGNOSTICS=1`, ranked rows also show each torrent's `reserve_bytes`,
+`cap_hit` and `speed_cv`.
+
 Diagnostic rows include download titles and are limited to 12 per rebalance.
 Review logs before sharing them; known credentials and common authentication
 query parameters are redacted, but logs can still contain private metadata.

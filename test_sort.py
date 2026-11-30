@@ -90,6 +90,9 @@ class RebalanceHarness:
             "ramp_state": {"last_ramp_at": 0},
             "qbt_queue_sync_state": {"order": None, "at": 0},
             "qbt_preferences_state": {"checked_at": 0},
+            "cascade_previous": {},
+            "cascade_rollup": {"started_at": None, "cycles": 0, "fill": 0.0, "err_num": 0.0, "err_den": 0.0,
+                               "capped": 0, "cap_bound": 0, "limit_sends": 0, "cv": []},
         }
 
     def _apply_actions(self, managed, actions, now):
@@ -371,6 +374,40 @@ class BandwidthCascadeTests(unittest.TestCase):
             self.assertEqual(app.effective_budget(55 * MB, 40), 30 * MB)
             self.assertEqual(app.effective_budget(55 * MB, 20 + app.THROTTLE_RELEASE_SECONDS - 1), 30 * MB)
             self.assertEqual(app.effective_budget(55 * MB, 20 + app.THROTTLE_RELEASE_SECONDS + 1), 55 * MB)
+
+
+class CascadeLoggingTests(unittest.TestCase):
+    def test_report_measures_estimate_error_and_cap_bound_torrents(self):
+        top = episode("Show", 1, 1, current_speed=6 * MB, smoothed_speed=8 * MB, recent_speed=10 * MB)
+        low = episode("Show", 1, 2, current_speed=4.8 * MB, smoothed_speed=4 * MB, recent_speed=4 * MB)
+        previous = {
+            "qbit:Show S01E01": {"reserve": 10 * MB, "limit": 0},
+            "qbit:Show S01E02": {"reserve": 5 * MB, "limit": 5 * MB},
+        }
+
+        summary, details, state = app.cascade_report([top, low], {"Show S01E01": 0, "Show S01E02": 3 * MB}, 20 * MB, previous)
+
+        self.assertAlmostEqual(summary["err_num"] / summary["err_den"], (4 + 0.2) / 15)
+        self.assertEqual((summary["capped"], summary["cap_bound"]), (1, 1))
+        self.assertTrue(details["qbit:Show S01E02"]["cap_hit"])
+        self.assertEqual(state["qbit:Show S01E02"], {"reserve": 4 * MB, "limit": 3 * MB})
+
+    def test_cycle_line_and_five_minute_rollup(self):
+        items = [episode("Show", 1, 1, total=500 * GB, current_speed=20 * MB), episode("Show", 1, 2, total=500 * GB, current_speed=30 * MB)]
+        harness = RebalanceHarness(items, stage_limit=55 * MB)
+        for _ in range(int(app.CASCADE_ROLLUP_SECONDS / 20) + 2):
+            harness.cycle()
+        output = harness.output.getvalue()
+
+        self.assertIn("[CASCADE] budget=52.45M/s used=47.68M/s fill=91%", output)
+        self.assertIn("cap_bound=", output)
+        self.assertEqual(output.count("[CASCADE-5M]"), 1)
+        self.assertNotIn("Show S01E01", output)
+
+    def test_speed_variation_needs_enough_samples(self):
+        self.assertIsNone(app.speed_variation([1, 2, 3]))
+        self.assertIsNone(app.speed_variation([0] * 10))
+        self.assertAlmostEqual(app.speed_variation([1, 3] * 5), 0.5)
 
 
 class RampTests(unittest.TestCase):
