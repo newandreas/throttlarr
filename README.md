@@ -11,10 +11,11 @@ Throttlarr is a Python service that manages download bandwidth for qBittorrent a
 
 * **Instant Response:** Uses media-server webhooks to start soft throttling the moment playback begins.
 * **Tracearr Sync:** Polls Tracearr on a configurable interval so throttling stays in sync with active streams, even when a webhook is missed.
-* **Prefetcharr Priority:** Scans recent Prefetcharr logs and prioritizes episode 1, episode 2, and the season pack in the prefetched season ahead of later episodes and normal downloads.
-* **Manual Override Detection:** Gives manually resumed downloads highest priority and excludes manually paused downloads from automation.
-* **Hybrid Queue Logic:** Keeps a priority-aware ordering across TV, prefetch items, manual overrides, and regular downloads instead of treating the queue as a flat list.
-* **SABnzbd Awareness:** Ignores stale SAB entries and manual pause states so the balancer does not interfere with user-driven downloads.
+* **Prefetcharr Priority:** Scans recent Prefetcharr logs for season searches and prioritizes episode 1, episode 2, and the season pack in the searched season.
+* **Bandwidth Cascade:** Treats the speed limit as a budget filled in ranked order. Lower-ranked torrents get per-torrent limits so the top ones get first claim, and dead or slow torrents leave their share to the next ones. Torrents are never stopped to make room.
+* **Nearly Done First:** A download that would finish within a few minutes at its recent speed jumps to the top.
+* **Ramp-Up:** New batches start a few torrents at a time, in ranked order, while the budget is underused.
+* **Manual Pause Respect:** Torrents you stop yourself are left alone and never resumed.
 * **SAB Throughput Probe:** When SABnzbd has priority, briefly reduces qBittorrent speed and compares before/during/after SAB rates. It retains the lower qBittorrent cap only when the sustained SAB improvement is confirmed.
 * **Scalable:** Supports 1, 2, or 100 media servers. If you have multiple Plex, Jellyfin, or Emby instances, Tracearr aggregates them all into one stream count.
 
@@ -58,6 +59,12 @@ services:
       # Prefetcharr VIP Integration
       - PREFETCHARR_LOGS_DIR=/prefetcharr_logs
       - QUEUE_DIAGNOSTICS=0 # Set to 1 for up to 12 ranked rows with titles per rebalance
+
+      # Bandwidth control (turn off qBittorrent torrent queueing, or set its max active downloads high)
+      - NEARLY_DONE_MINUTES=5      # Finishes within this at its recent speed -> ranks first
+      - RAMP_STEP=3                # New torrents started per ramp step
+      - RAMP_INTERVAL_SECONDS=120  # Minimum time between ramp steps
+      - THROTTLE_RELEASE_MINUTES=5 # Wait this long after playback before raising the budget again
     volumes:
       # Mount the parent prefetcharr log directory as Read-Only to enable VIP queue priority
       - /opt/appdata/prefetcharr/logs:/prefetcharr_logs:ro
@@ -93,36 +100,43 @@ docker compose up -d
 
 ## 🔧 Configuration
 
-### Queue priority and override behavior
+### Queue priority and bandwidth
 
-Completed and stale downloads are excluded from automatic ranking. Manually
-paused downloads are excluded and never auto-resumed. Remaining downloads
-follow these priority tiers, from highest to lowest:
+See the [download queue priority policy](docs/queue-priority.md) for the full
+rules and development guidance.
 
-See the [download queue priority policy](docs/queue-priority.md) for the
-full rules and development guidance.
+Completed downloads are excluded; everything else is managed until it finishes.
+Torrents you stop yourself are never resumed. Throttlarr marks torrents it holds
+back with the `throttlarr-held` qBittorrent tag; a stopped torrent without that
+tag counts as a manual pause.
 
-1. **Manual resume:** A download manually resumed by the user gets the highest priority.
-2. **Prefetcharr targets:** Matching titles in the prefetched season outrank normal downloads. Episode 1 ranks first, episode 2 ranks next, and the season pack ranks after them. Episodes 3 and later remain outside the Prefetcharr tier, and later seasons do not qualify solely for being newer. Targeted downloads keep this priority while in progress.
-3. **Early finish:** A waiting movie may move ahead of normal in-progress work when its full size is smaller than the top-ranked normal download's remaining bytes. A waiting TV episode uses the same comparison against the top-ranked normal in-progress TV episode. Neither promotion jumps ahead of manual resumes or Prefetcharr targets.
-4. **Other in-progress downloads:** The smallest remaining amount comes first.
-5. **Normal TV episodes:** Newer seasons come first, then earlier episodes within each season. Individual episodes sort before season packs.
-6. **Other waiting movies:** These follow normal TV and sort smaller first.
-7. **Ties:** Queue age, source, then ID make equal-priority ordering deterministic.
+Ranking, highest first:
 
-Priority describes precedence, not predicted completion time. Throttlarr
-coordinates an aggregate speed limit across qBittorrent and SABnzbd, lets
-available capacity cascade to lower-ranked work, and synchronizes the ranked
-order to qBittorrent. SABnzbd still schedules within its own queue, and actual
-per-download speeds vary. When SABnzbd is first and both clients are active,
-Throttlarr also performs a bounded production probe: four samples each at
+1. **Nearly done:** would finish within `NEARLY_DONE_MINUTES` at its recent speed (the best smoothed speed in the last 10 minutes). Dead downloads never qualify.
+2. **Prefetcharr targets:** episode 1, episode 2, then the season pack of the season in a recent Prefetcharr `Searching season num=N` line.
+3. **Normal order:** episode 1 of every show, then episode 2, then movies, then episode 3, 4, and so on, then season packs. Within each group, fewer bytes left first; two downloads swap only when that differs by more than 10%.
+4. **Ties:** queue age, source, then ID.
+
+The active speed limit is the budget. Each started download, in ranked order,
+reserves what it uses (or recently used); each torrent is limited to what the
+ones above it leave, never below 50 KiB/s. When playback starts the budget drops
+at once, squeezing the lowest-ranked downloads first; it rises again only
+after `THROTTLE_RELEASE_MINUTES` without the lower limit. Throttlarr stops
+torrents only to hold back part of a new batch (`RAMP_STEP` at a time,
+every `RAMP_INTERVAL_SECONDS`, while less than 85% of the budget is used).
+Nearly-done and Prefetcharr torrents start at once. Every stop, start and
+release is logged as `[QBT] stop|start|release id=... tier=... reason=...`.
+
+Throttlarr also splits the aggregate limit between qBittorrent and SABnzbd,
+writes the ranked order to qBittorrent's queue at most every 5 minutes when it
+changed, and reorders SABnzbd's queue. When SABnzbd is first and both clients
+are active, Throttlarr performs a bounded production probe: four samples each at
 normal allocation, a 1 MiB/s qBittorrent cap, and restored normal allocation.
 Samples are at least 15 seconds apart. If SABnzbd is at least 2 MiB/s and 10%
 faster than both surrounding averages, the lower qBittorrent cap remains until
 SABnzbd becomes inactive; otherwise, normal allocation resumes and another
 probe waits 15 minutes. The same cooldown applies after service startup. A
-probe is aborted if SABnzbd loses priority, either client becomes inactive, or
-a manual qBittorrent-resume override is active.
+probe is aborted if SABnzbd loses priority or either client becomes inactive.
 
 ### Troubleshooting logs
 

@@ -46,7 +46,7 @@ class SabSpeedProbeTests(unittest.TestCase):
         ))
         self.assertEqual(app.sab_probe_state['phase'], 'cooldown')
 
-    def test_manual_override_ends_a_confirmed_probe_cap(self):
+    def test_inactive_qbittorrent_ends_a_confirmed_probe_cap(self):
         self.run_samples([10 * MIB] * 4)
         self.run_samples([14 * MIB] * 4, now_start=80)
         self.run_samples([10 * MIB] * 4, now_start=160)

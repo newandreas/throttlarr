@@ -7,6 +7,7 @@ import re
 import requests
 import threading
 import time
+from functools import cmp_to_key
 
 app = Flask(__name__)
 
@@ -34,8 +35,6 @@ SAB_HOST = fix_url(os.getenv('SAB_HOST', 'sabnzbd:8080'))
 SAB_API_KEY = os.getenv('SAB_API_KEY', '')
 THROTTLARR_API_TOKEN = os.getenv('THROTTLARR_API_TOKEN', '')
 
-MAX_FILLS = int(os.environ.get('MAX_FILLS', 10))
-
 def sanitize_log_text(value, max_length=400):
     text = ' '.join(str(value).split())
     for secret in (QBT_PASS, TRACEARR_TOKEN, SAB_API_KEY, THROTTLARR_API_TOKEN):
@@ -59,6 +58,41 @@ def log_message(level, message):
 
 def log_error(context, error):
     log_message('ERROR', f'{context}: {sanitize_log_text(error)}')
+
+
+def env_int(name, default):
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        log_message('WARNING', f'Invalid {name} provided. Defaulting to {default}.')
+        return default
+
+
+# Bandwidth model: the active speed limit is a budget filled in ranked order. Throttlarr
+# steers it with per-torrent download limits and never stops a torrent for bandwidth.
+# A download that would finish within this time at its recent speed ranks first.
+NEARLY_DONE_SECONDS = max(60, env_int('NEARLY_DONE_MINUTES', 5) * 60)
+# "Recent speed" is the best smoothed speed in this window.
+SPEED_PEAK_WINDOW_SECONDS = 10 * 60
+SPEED_EWMA_ALPHA = 0.35
+# New torrents start in rank order, RAMP_STEP at a time, while the budget is underused.
+RAMP_STEP = max(1, env_int('RAMP_STEP', 3))
+RAMP_INTERVAL_SECONDS = max(20, env_int('RAMP_INTERVAL_SECONDS', 120))
+RAMP_FILL_RATIO = 0.85
+# A lower budget applies at once; a higher one only after it has held this long.
+THROTTLE_RELEASE_SECONDS = max(0, env_int('THROTTLE_RELEASE_MINUTES', 5) * 60)
+# Per-torrent limits never go below this, so squeezed torrents keep their peers.
+TORRENT_LIMIT_FLOOR = 50 * 1024
+# Per-torrent limits are resent only when they change by more than this ratio.
+TORRENT_LIMIT_CHANGE_RATIO = 0.20
+# Equal-bucket downloads swap places only when bytes left differ by more than this.
+TIE_MARGIN_RATIO = 0.10
+# Tag marking torrents Throttlarr stopped. A stopped torrent without it is a manual pause.
+HELD_TAG = 'throttlarr-held'
+TOGGLE_GRACE_SECONDS = 45
+# The ranked order is written to qBittorrent's queue at most this often.
+QBT_QUEUE_SYNC_MIN_SECONDS = 5 * 60
+QBT_PREFERENCES_CHECK_SECONDS = 60 * 60  # queueing warning interval
 
 
 # Speed settings are staged so the app can react to media playback without forcing a
@@ -90,9 +124,6 @@ except ValueError:
     log_message('WARNING', 'Invalid TRACEARR_SYNC_INTERVAL provided. Defaulting to 300 seconds.')
     TRACEARR_SYNC_INTERVAL = 300
 
-# Old items are intentionally treated as low-priority once they age out of the active window.
-MAX_RECENT_SECONDS = 60 * 60 * 3  # 3 hours
-
 # Shared state that the rebalance loop uses to decide what is active, what is paused, and
 # which limits have actually been applied to each client.
 throttle_level = 0  # 0 = normal, 1 = soft throttle, 2 = hard throttle
@@ -102,11 +133,20 @@ last_applied_sab_limit = None
 last_applied_qbt_limit = None
 last_applied_qbt_mode = None
 
-active_prefetch_shows = {}  # normalized title -> lowest recently watched season (None = unknown)
+active_prefetch_shows = {}  # normalized title -> lowest recently searched (prefetched) season
 last_prefetch_check = 0
-qbt_intended_states = {}
-qbt_manual_overrides = set()
-qbt_manual_pauses = set()
+# id -> (wanted_running, time) for stops/starts Throttlarr sent recently.
+qbt_recent_toggles = {}
+# Torrent ids seen before; None until the first poll, so a restart stops nothing.
+qbt_known_ids = None
+# item key -> {'ewma': float, 'samples': [(time, ewma)]}
+speed_history = {}
+nearly_done_keys = set()
+previous_rank = {}
+budget_history = []  # [(time, limit)] within THROTTLE_RELEASE_SECONDS
+ramp_state = {'last_ramp_at': 0}
+qbt_queue_sync_state = {'order': None, 'at': 0}
+qbt_preferences_state = {'checked_at': 0}
 SAB_PROBE_SAMPLE_COUNT = 4
 SAB_PROBE_SAMPLE_INTERVAL_SECONDS = 15
 SAB_PROBE_COOLDOWN_SECONDS = 15 * 60
@@ -121,8 +161,51 @@ sab_probe_state = {
 
 # Helper functions live here. Most of the service logic is intentionally small and data-driven
 # so the balancing loop can stay deterministic and easier to reason about.
+PREFETCH_TIMESTAMP = r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)'
+PREFETCH_TITLE_RE = re.compile(PREFETCH_TIMESTAMP + r'.*?\btitle="([^"]+)"', re.IGNORECASE)
+PREFETCH_SEASON_SEARCH_RE = re.compile(PREFETCH_TIMESTAMP + r'.*?\bSearching season num=(\d+)', re.IGNORECASE)
+PREFETCH_WINDOW = timedelta(hours=6)
+
+
+def normalize_title(value):
+    """Lowercase a show or release name and reduce punctuation to single spaces."""
+    text = re.sub(r"['\u2019]", '', str(value).lower())
+    return ' '.join(re.sub(r'[^0-9a-z]+', ' ', text).split())
+
+
+def parse_prefetch_log_lines(lines, cutoff):
+    """Return {normalized title: lowest season} for recent Prefetcharr season searches.
+
+    Prefetcharr logs the watched episode on a `title=` line and, when it prefetches,
+    a following `Searching season num=N` line. The searched season is the prefetched
+    season; a watched episode without a season search gives no priority.
+    """
+    shows = {}
+    last_title = None
+    for line in lines:
+        title_match = PREFETCH_TITLE_RE.search(line)
+        if title_match:
+            last_title = normalize_title(title_match.group(2))
+            continue
+
+        search_match = PREFETCH_SEASON_SEARCH_RE.search(line)
+        if not search_match or not last_title:
+            continue
+        try:
+            logged_at = datetime.fromisoformat(search_match.group(1).replace('Z', '+00:00'))
+        except ValueError:
+            continue
+        if logged_at < cutoff:
+            continue
+
+        season = int(search_match.group(2))
+        previous = shows.get(last_title)
+        shows[last_title] = season if previous is None else min(previous, season)
+    return shows
+
+
 def update_prefetch_shows():
-    """Scans recent Prefetcharr logs and caches active TV titles for the current window."""
+    """Scans recent Prefetcharr logs and caches prefetched seasons for the current window."""
     global active_prefetch_shows, last_prefetch_check
 
     # We only re-read the log directory once a minute to avoid a hot loop on large log files.
@@ -132,52 +215,27 @@ def update_prefetch_shows():
     if not PREFETCHARR_LOGS_DIR or not os.path.exists(PREFETCHARR_LOGS_DIR):
         return
 
+    cutoff_time = datetime.now(timezone.utc) - PREFETCH_WINDOW
+    cutoff_epoch = cutoff_time.timestamp()
     recent_shows = {}
-
-    # Match the timestamp and title from Prefetcharr log entries so we can find active shows
-    # without needing a dedicated API or database.
-    log_pattern = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z).*?title="([^"]+)"', re.IGNORECASE)
-
-    # Compare against UTC time explicitly so the cutoff matches the log timestamps.
-    cutoff_time = datetime.now(timezone.utc) - timedelta(hours=6)
 
     for root, _, files in os.walk(PREFETCHARR_LOGS_DIR):
         for file in files:
-            if 'log' in file.lower():
-                filepath = os.path.join(root, file)
-                try:
-                    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                        for line in f:
-                            match = log_pattern.search(line)
-                            if match:
-                                time_str = match.group(1)
-                                title = match.group(2).lower().replace('.', ' ').replace('_', ' ').replace('-', ' ').strip()
-                                season_match = re.search(r'\bseason:\s*(\d+)', line, re.IGNORECASE)
-                                episode_match = re.search(r'\bepisode:\s*(\d+)', line, re.IGNORECASE)
-                                
-                                # Convert the log's UTC string to a datetime object
-                                try:
-                                    log_time = datetime.fromisoformat(time_str.replace('Z', '+00:00'))
-                                    
-                                    if log_time >= cutoff_time:
-                                        season = int(season_match.group(1)) if season_match else None
-                                        episode = int(episode_match.group(1)) if episode_match else None
-                                        if title not in recent_shows:
-                                            recent_shows[title] = (season, episode)
-                                        else:
-                                            prev_season, prev_episode = recent_shows[title]
-                                            if prev_season is None or season is None:
-                                                recent_shows[title] = (None, None)
-                                            elif season < prev_season:
-                                                recent_shows[title] = (season, episode)
-                                            elif season == prev_season:
-                                                earliest_episode = None if prev_episode is None or episode is None else min(prev_episode, episode)
-                                                recent_shows[title] = (season, earliest_episode)
-                                except ValueError:
-                                    pass
-                except Exception:
-                    pass
-    
+            if 'log' not in file.lower():
+                continue
+            filepath = os.path.join(root, file)
+            try:
+                # Rotated daily logs older than the window cannot hold recent searches.
+                if os.path.getmtime(filepath) < cutoff_epoch:
+                    continue
+                with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                    file_shows = parse_prefetch_log_lines(f, cutoff_time)
+            except OSError:
+                continue
+            for title, season in file_shows.items():
+                previous = recent_shows.get(title)
+                recent_shows[title] = season if previous is None else min(previous, season)
+
     active_prefetch_shows = recent_shows
     last_prefetch_check = time.time()
 
@@ -212,25 +270,20 @@ def sab_sync_queue_order(managed_items):
         log_error('[SAB] Failed to sync queue order', exc)
 
 
-def qbt_sync_queue_order(managed_items):
-    qbt_items = [item for item in managed_items if item['source'] == 'qbit']
+def qbt_sync_queue_order(ordered_items):
+    """Write the given order to qBittorrent's queue. Returns True when nothing failed."""
+    qbt_items = [item for item in ordered_items if item['source'] == 'qbit']
     if len(qbt_items) <= 1:
-        return
+        return True
 
-    is_sorted = True
-    for i in range(len(qbt_items) - 1):
-        pos1 = qbt_items[i].get('qbt_pos', -1)
-        pos2 = qbt_items[i+1].get('qbt_pos', -1)
-        
-        p1 = 99999 if pos1 < 0 else pos1
-        p2 = 99999 if pos2 < 0 else pos2
-        
-        if p1 >= p2:
-            is_sorted = False
-            break
-
-    if is_sorted:
-        return
+    # qBittorrent reports position 0 for every torrent while its queueing is disabled;
+    # topPrio is rejected then and the order has no effect.
+    positions = [item.get('qbt_pos', -1) for item in qbt_items]
+    if all(position <= 0 for position in positions):
+        return True
+    known = [position if position > 0 else float('inf') for position in positions]
+    if all(known[i] < known[i + 1] for i in range(len(known) - 1)):
+        return True
 
     try:
         session = qbt_login_session()
@@ -242,6 +295,22 @@ def qbt_sync_queue_order(managed_items):
             )
     except Exception as exc:
         log_error('[QBT] Failed to sync queue order', exc)
+        return False
+    log_message('INFO', f'[QBT] Queue order synced for {len(qbt_items)} torrents')
+    return True
+
+
+def qbt_check_queueing(qbt_items, now):
+    """Warn (at most hourly) when qBittorrent's own queue holds back started torrents."""
+    queued = sum(item.get('state') == 'queueddl' for item in qbt_items)
+    if not queued or now - qbt_preferences_state['checked_at'] < QBT_PREFERENCES_CHECK_SECONDS:
+        return
+    qbt_preferences_state['checked_at'] = now
+    log_message(
+        'WARNING',
+        f'[QBT] {queued} started torrents are queued by qBittorrent. Disable torrent queueing in '
+        'qBittorrent or raise its maximum active downloads; Throttlarr manages bandwidth itself.',
+    )
 
 
 def parse_size_to_bytes(value):
@@ -489,8 +558,14 @@ def qbt_login_session():
     return session
 
 
-def qbt_get_downloads():
-    global qbt_intended_states, qbt_manual_overrides, qbt_manual_pauses
+def qbt_get_downloads(now=None):
+    """Return incomplete qBittorrent torrents as queue items.
+
+    A stopped torrent carrying HELD_TAG was stopped by Throttlarr (`is_paused`).
+    A stopped torrent without it is a manual pause and is never resumed. A running
+    torrent that still carries the tag was started by the user (`user_started`).
+    """
+    now = int(time.time()) if now is None else now
     try:
         session = qbt_login_session()
         response = session.get(f"{QBT_HOST}/api/v2/torrents/info?filter=all", timeout=10)
@@ -500,100 +575,68 @@ def qbt_get_downloads():
         log_error('[QBT] Failed to fetch torrents', exc)
         return []
 
-    now = int(time.time())
+    for hash_id, (_, toggled_at) in list(qbt_recent_toggles.items()):
+        if now - toggled_at > TOGGLE_GRACE_SECONDS:
+            del qbt_recent_toggles[hash_id]
+
     downloads = []
     for torrent in torrents:
         state = torrent.get('state', '').lower()
-        if state not in {'downloading', 'stalleddl', 'queueddl', 'pauseddl', 'stoppeddl', 'forceddl'}:
+        if state not in {'downloading', 'stalleddl', 'queueddl', 'pauseddl', 'stoppeddl', 'forceddl', 'metadl', 'forcedmetadl'}:
             continue
 
-        added_on = int(torrent.get('added_on', 0) or 0)
-        name = torrent.get('name', '')
-        current_speed = int(torrent.get('dlspeed', 0) or 0)
-        paused = state in {'pauseddl', 'stoppeddl'}
         hash_id = torrent.get('hash', '')
-        
-        # Track manual qBittorrent changes with a 45-second grace period to allow 
-        # for slow disk cache flushes on massive 4K files.
-        if hash_id in qbt_intended_states:
-            state_data = qbt_intended_states[hash_id]
-            
-            # Handle hot-reloads cleanly
-            if not isinstance(state_data, dict):
-                state_data = {'paused': state_data, 'time': 0}
-                qbt_intended_states[hash_id] = state_data
-                
-            intended_paused = state_data['paused']
-            
-            if now - state_data['time'] > 45:
-                if intended_paused and not paused:
-                    qbt_manual_overrides.add(hash_id)
-                    qbt_manual_pauses.discard(hash_id)
-                elif not intended_paused and paused:
-                    qbt_manual_pauses.add(hash_id)
-                    qbt_manual_overrides.discard(hash_id)
-                elif not paused and hash_id in qbt_manual_pauses:
-                    qbt_manual_pauses.discard(hash_id)
-        elif hash_id in qbt_manual_pauses and not paused:
-            qbt_manual_pauses.discard(hash_id)
+        name = torrent.get('name', '')
+        added_on = int(torrent.get('added_on', 0) or 0)
+        stopped = state in {'pauseddl', 'stoppeddl'}
+        tags = {tag.strip() for tag in str(torrent.get('tags', '') or '').split(',') if tag.strip()}
+        held_tag = HELD_TAG in tags
+        recent = qbt_recent_toggles.get(hash_id)
+        pending_start = recent is not None and recent[0] is True
+        pending_stop = recent is not None and recent[0] is False
 
-        total_size = int(torrent.get('size', 0) or torrent.get('total_size', 0) or 0)
+        if stopped:
+            is_paused = held_tag or pending_stop
+            is_manual_pause = not is_paused and not pending_start
+            if pending_start:
+                is_paused = False
+        else:
+            is_paused = pending_stop
+            is_manual_pause = False
+        user_started = not stopped and held_tag and not pending_stop
+
+        has_metadata = torrent.get('has_metadata', True) is not False and state not in {'metadl', 'forcedmetadl'}
+        total_size = int(torrent.get('size', 0) or torrent.get('total_size', 0) or 0) if has_metadata else 0
+        completed_bytes = int(torrent.get('completed', 0) or 0)
         season, episode, kind = parse_priority(name)
-        is_tv = kind in (0, 1)
-        
+        # qBittorrent's WebAPI reports the queue position as `priority` (0 = not queued).
         try:
-            qbt_pos = int(torrent.get('queue_position', -1))
+            qbt_pos = int(torrent.get('priority', torrent.get('queue_position', -1)))
         except (ValueError, TypeError):
             qbt_pos = -1
 
-        intended_state = qbt_intended_states.get(hash_id)
-        pause_transition_pending = (
-            paused
-            and isinstance(intended_state, dict)
-            and intended_state.get('paused') is False
-            and now - intended_state.get('time', 0) <= 45
-        )
-
-        item = {
+        downloads.append({
             'source': 'qbit',
             'id': hash_id,
             'name': name,
             'added_on': added_on,
             'state': state,
-            'current_speed': 0 if paused else current_speed,
-            'completed_bytes': int(torrent.get('completed', 0) or 0),
+            'current_speed': 0 if stopped else int(torrent.get('dlspeed', 0) or 0),
+            'completed_bytes': completed_bytes,
+            'remaining_bytes': max(0, total_size - completed_bytes) if total_size > 0 else None,
             'eta_seconds': int(torrent.get('eta', 0) or 0) if torrent.get('eta') is not None else None,
-            'is_paused': paused,
+            'is_paused': is_paused,
+            'is_manual_pause': is_manual_pause,
+            'user_started': user_started,
             'total_size': total_size,
-            'is_tv': is_tv,
+            'has_metadata': has_metadata,
+            'is_tv': kind in (0, 1),
             'qbt_pos': qbt_pos,
+            'dl_limit': int(torrent.get('dl_limit', 0) or 0),
             'priority': (season, episode, kind, added_on),
-            'is_manual_override': hash_id in qbt_manual_overrides,
-            'is_manual_pause': hash_id in qbt_manual_pauses or pause_transition_pending
-        }
-        item['remaining_bytes'] = max(0, item['total_size'] - item['completed_bytes']) if item['total_size'] > 0 else None
-
-        intended_state = qbt_intended_states.get(hash_id)
-        throttlarr_paused = isinstance(intended_state, dict) and intended_state.get('paused') is True
-
-        # Updated API endpoints for Rescue block
-        if now - added_on > MAX_RECENT_SECONDS:
-            qbt_intended_states.pop(hash_id, None)
-            qbt_manual_overrides.discard(hash_id)
-            
-            if paused and throttlarr_paused and hash_id not in qbt_manual_pauses:
-                try:
-                    resp = session.post(f"{QBT_HOST}/api/v2/torrents/start", data={'hashes': hash_id}, timeout=5)
-                    if resp.status_code == 404:
-                        session.post(f"{QBT_HOST}/api/v2/torrents/resume", data={'hashes': hash_id}, timeout=5)
-                    log_message('INFO', f"[QBT] Released stale service-paused torrent id={hash_id[:8]}")
-                except Exception as exc:
-                    log_error(f"[QBT] Failed stale torrent rescue id={hash_id[:8]}", exc)
-            
-            continue 
-
-        downloads.append(item)
+        })
     return downloads
+
 
 def sab_get_downloads():
     if not SAB_API_KEY:
@@ -668,14 +711,9 @@ def sab_get_downloads():
             'is_tv': is_tv,
             'sab_pos': index,
             'priority': (season, episode, kind, added_on),
-            'is_manual_override': str(slot.get('priority', '0')) == '2',
             'is_manual_pause': paused,
         }
         item['remaining_bytes'] = max(0, total_size - item['completed_bytes']) if total_size > 0 else None
-
-        if now - added_on > MAX_RECENT_SECONDS:
-            continue # SABnzbd items just drop off the radar
-
         downloads.append(item)
     return downloads
 
@@ -714,110 +752,236 @@ def get_effective_total_speed():
     return historical_peak_speed or float('inf')
 
 
-def tv_priority_sort_key(item):
-    priority = item.get('priority', (float('inf'), float('inf'), 2, 0))
-    season = priority[0]
-    episode = priority[1]
-    is_season_pack = episode == 999
-    stable_key = (
+def item_key(item):
+    return f"{item.get('source')}:{item.get('id')}"
+
+
+def stable_key(item):
+    return (
         item.get('added_on', 0) or 0,
         str(item.get('source', '')),
         str(item.get('id', '')),
     )
-    return (is_season_pack, -season, episode, *stable_key)
+
+
+def bytes_left(item):
+    remaining = item.get('remaining_bytes')
+    return float('inf') if remaining is None else remaining
 
 
 def prefetch_priority_sort_key(item):
     episode = item.get('priority', (float('inf'), float('inf'), 2, 0))[1]
-    if episode == 1:
-        episode_tier = 0
-    elif episode == 2:
-        episode_tier = 1
-    elif episode == 999:
-        episode_tier = 2
-    else:
-        episode_tier = 3
-
-    stable_key = (
-        item.get('added_on', 0) or 0,
-        str(item.get('source', '')),
-        str(item.get('id', '')),
-    )
-    return (episode_tier, *stable_key)
+    episode_tier = {1: 0, 2: 1, 999: 2}.get(episode, 3)
+    return (episode_tier, *stable_key(item))
 
 
 def is_prefetch_target(item, prefetch_shows):
+    """True for episode 1, episode 2 or a season pack in a prefetched season."""
     if not item.get('is_tv'):
         return False
 
-    clean_name = item['name'].lower().replace('.', ' ').replace('_', ' ').replace('-', ' ').strip()
     item_season, item_episode = item['priority'][:2]
-    for title, trigger in prefetch_shows.items():
-        if not re.search(r'\b' + re.escape(title) + r'\b', clean_name):
-            continue
+    if item_episode not in {1, 2, 999}:
+        return False
 
-        if isinstance(trigger, tuple):
-            trigger_season, trigger_episode = trigger
-        else:
-            trigger_season, trigger_episode = trigger, None
-
-        is_eligible_episode = item_episode in {1, 2, 999}
-        if trigger_season is None:
-            if is_eligible_episode:
-                return True
-        elif item_season == trigger_season and is_eligible_episode:
+    clean_name = normalize_title(item['name'])
+    for title, season in prefetch_shows.items():
+        if item_season == season and re.search(r'\b' + re.escape(title) + r'\b', clean_name):
             return True
     return False
 
 
-def queue_priority_order(items, now=None):
-    """Return eligible items in the order defined by docs/queue-priority.md."""
-    now = int(time.time()) if now is None else now
+SEASON_PACK_BUCKET = 10_000
+MOVIE_BUCKET = 2.5  # after every E02, before every E03
+
+
+def rank_bucket(item):
+    """Normal-order bucket: episode number for TV, MOVIE_BUCKET for movies, packs last."""
+    if not item.get('is_tv'):
+        return MOVIE_BUCKET
+    episode = item.get('priority', (999, 999))[1]
+    return SEASON_PACK_BUCKET if episode >= 999 else episode
+
+
+def bucket_tier(bucket):
+    if bucket == MOVIE_BUCKET:
+        return 'movie'
+    if bucket == SEASON_PACK_BUCKET:
+        return 'season-pack'
+    return 'episode'
+
+
+def queue_priority_order(items, nearly_done=frozenset(), previous=None):
+    """Return eligible items in the order defined by docs/queue-priority.md.
+
+    `nearly_done` holds item keys in the nearly-done tier; they sort by the
+    precomputed `finish_seconds`. `previous` maps item keys to their last rank so
+    downloads in the same bucket swap only when bytes left differ by more than
+    TIE_MARGIN_RATIO. Each returned item gets a `queue_tier`.
+    """
+    previous = previous or {}
     eligible = []
     for item in items:
-        added_on = item.get('added_on', 0) or 0
         if item.get('is_manual_pause') or item.get('state') in {'completed', 'seeding', 'uploading'}:
             continue
-        if added_on and now - added_on > MAX_RECENT_SECONDS:
-            continue
         total_size = item.get('total_size', 0) or 0
-        completed_bytes = item.get('completed_bytes', 0) or 0
-        if total_size > 0 and completed_bytes >= total_size:
+        if total_size > 0 and (item.get('completed_bytes', 0) or 0) >= total_size:
             continue
         eligible.append(item)
 
-    stable_key = lambda item: (
-        item.get('added_on', 0) or 0,
-        str(item.get('source', '')),
-        str(item.get('id', '')),
+    finishing = sorted(
+        (item for item in eligible if item_key(item) in nearly_done),
+        key=lambda item: (item.get('finish_seconds', float('inf')), *stable_key(item)),
     )
-    remaining = lambda item: item.get('remaining_bytes') if item.get('remaining_bytes') is not None else float('inf')
-    total_size = lambda item: item.get('total_size', 0) or 0
-    completed = lambda item: item.get('completed_bytes', 0) or 0
+    prefetch = sorted(
+        (item for item in eligible if item_key(item) not in nearly_done and item.get('is_prefetch')),
+        key=prefetch_priority_sort_key,
+    )
+    normal = [item for item in eligible if item_key(item) not in nearly_done and not item.get('is_prefetch')]
 
-    manual = sorted((item for item in eligible if item.get('is_manual_override')), key=stable_key)
-    prefetch = sorted((item for item in eligible if item.get('is_prefetch') and not item.get('is_manual_override')), key=prefetch_priority_sort_key)
-    normal = [item for item in eligible if not item.get('is_manual_override') and not item.get('is_prefetch')]
-    in_progress = sorted((item for item in normal if completed(item) > 0), key=lambda item: (remaining(item), *stable_key(item)))
-    waiting = [item for item in normal if completed(item) == 0]
+    def compare(first, second):
+        first_bucket, second_bucket = rank_bucket(first), rank_bucket(second)
+        if first_bucket != second_bucket:
+            return -1 if first_bucket < second_bucket else 1
+        first_left, second_left = bytes_left(first), bytes_left(second)
+        first_prev, second_prev = previous.get(item_key(first)), previous.get(item_key(second))
+        close = (
+            first_left != float('inf') and second_left != float('inf')
+            and abs(first_left - second_left) <= TIE_MARGIN_RATIO * max(first_left, second_left)
+        )
+        if first_left != second_left and not (close and first_prev is not None and second_prev is not None):
+            return -1 if first_left < second_left else 1
+        if first_prev is not None and second_prev is not None and first_prev != second_prev:
+            return -1 if first_prev < second_prev else 1
+        first_stable, second_stable = stable_key(first), stable_key(second)
+        return (first_stable > second_stable) - (first_stable < second_stable)
 
-    top_normal = in_progress[0] if in_progress else None
-    top_tv_episode = next((item for item in in_progress if item.get('is_tv') and item['priority'][1] < 999), None)
-    promoted = []
-    remaining_waiting = []
-    for item in waiting:
-        is_movie = not item.get('is_tv')
-        is_tv_episode = item.get('is_tv') and item['priority'][1] < 999
-        comparison_item = top_normal if is_movie else top_tv_episode if is_tv_episode else None
-        if comparison_item is not None and total_size(item) < remaining(comparison_item):
-            promoted.append(item)
-        else:
-            remaining_waiting.append(item)
-    promoted.sort(key=lambda item: (total_size(item), *stable_key(item)))
+    normal.sort(key=cmp_to_key(compare))
 
-    waiting_tv = sorted((item for item in remaining_waiting if item.get('is_tv')), key=tv_priority_sort_key)
-    waiting_movies = sorted((item for item in remaining_waiting if not item.get('is_tv')), key=lambda item: (total_size(item), *stable_key(item)))
-    return manual + prefetch + promoted + in_progress + waiting_tv + waiting_movies
+    for item in finishing:
+        item['queue_tier'] = 'nearly-done'
+    for item in prefetch:
+        item['queue_tier'] = 'prefetch'
+    for item in normal:
+        item['queue_tier'] = bucket_tier(rank_bucket(item))
+    return finishing + prefetch + normal
+
+
+def update_speed_history(items, now):
+    """Set `smoothed_speed` and `recent_speed` (best smoothed speed in the window)."""
+    seen = set()
+    for item in items:
+        key = item_key(item)
+        seen.add(key)
+        record = speed_history.setdefault(key, {'ewma': float(item.get('current_speed', 0) or 0), 'samples': []})
+        speed = float(item.get('current_speed', 0) or 0)
+        record['ewma'] = SPEED_EWMA_ALPHA * speed + (1 - SPEED_EWMA_ALPHA) * record['ewma']
+        record['samples'] = [(at, value) for at, value in record['samples'] if now - at <= SPEED_PEAK_WINDOW_SECONDS]
+        record['samples'].append((now, record['ewma']))
+        item['smoothed_speed'] = record['ewma']
+        item['recent_speed'] = max(value for _, value in record['samples'])
+    for key in list(speed_history):
+        if key not in seen:
+            del speed_history[key]
+
+
+def update_nearly_done(items, current):
+    """Return the nearly-done key set, with `finish_seconds` set on each item.
+
+    A download enters when it would finish within NEARLY_DONE_SECONDS at its recent
+    speed and stays until that estimate exceeds twice the threshold. A download
+    with no recent speed never qualifies.
+    """
+    result = set()
+    for item in items:
+        remaining = item.get('remaining_bytes')
+        speed = item.get('recent_speed', 0) or 0
+        finish = remaining / speed if remaining is not None and speed > 0 else float('inf')
+        item['finish_seconds'] = finish
+        limit = NEARLY_DONE_SECONDS * (2 if item_key(item) in current else 1)
+        if finish <= limit:
+            result.add(item_key(item))
+    return result
+
+
+def effective_budget(current_limit, now):
+    """Apply a lower limit at once and a higher one only after THROTTLE_RELEASE_SECONDS."""
+    budget_history.append((now, current_limit))
+    budget_history[:] = [(at, value) for at, value in budget_history if now - at <= THROTTLE_RELEASE_SECONDS]
+    return min(value for _, value in budget_history)
+
+
+def is_started(item):
+    if item['source'] == 'sab':
+        return item.get('state') == 'downloading' and not item.get('is_paused')
+    return not item.get('is_paused') and not item.get('is_manual_pause')
+
+
+def plan_torrent_limits(ranked, pool):
+    """Return {torrent id: bytes/s limit, 0 = unlimited} for started torrents.
+
+    Bandwidth cascades down the ranking: each started download reserves the larger
+    of its smoothed and recent speed, and every torrent is capped at what the
+    downloads above it leave, never below TORRENT_LIMIT_FLOOR. With an unknown or
+    unlimited pool, every torrent is unlimited.
+    """
+    limits = {}
+    left = pool
+    for item in ranked:
+        if not is_started(item):
+            continue
+        if item['source'] == 'qbit':
+            if pool == float('inf') or left >= pool * 0.99:
+                limits[item['id']] = 0
+            else:
+                limits[item['id']] = max(TORRENT_LIMIT_FLOOR, int(left))
+        reserve = max(item.get('smoothed_speed', 0) or 0, item.get('recent_speed', 0) or 0)
+        left = max(0, left - reserve)
+    return limits
+
+
+def limit_needs_update(current, wanted):
+    if current <= 0 or wanted <= 0:
+        return (current <= 0) != (wanted <= 0)
+    return abs(wanted - current) > TORRENT_LIMIT_CHANGE_RATIO * current
+
+
+def plan_ramp(ranked, new_ids, pool, observed, now):
+    """Return ({id: action} for qBittorrent torrents to start or stop) under the ramp.
+
+    Held and newly added torrents are candidates. Nearly-done and Prefetcharr
+    candidates start at once. Otherwise up to RAMP_STEP candidates start, in rank
+    order, when the budget is underused and the last ramp step is RAMP_INTERVAL_SECONDS
+    old. New torrents that are not chosen are stopped and held. Started torrents are
+    never stopped.
+    """
+    actions = {}
+    candidates = [
+        item for item in ranked
+        if item['source'] == 'qbit' and (item.get('is_paused') or item['id'] in new_ids)
+    ]
+    if not candidates:
+        return actions
+
+    unlimited = pool == float('inf')
+    ramp_due = unlimited or (
+        observed < RAMP_FILL_RATIO * pool and now - ramp_state['last_ramp_at'] >= RAMP_INTERVAL_SECONDS
+    )
+    allowance = len(candidates) if unlimited else RAMP_STEP if ramp_due else 0
+    used_step = False
+    for item in candidates:
+        priority = item.get('queue_tier') in {'nearly-done', 'prefetch'}
+        if priority or allowance > 0:
+            if not priority:
+                allowance -= 1
+                used_step = True
+            if item.get('is_paused'):
+                actions[item['id']] = 'start-priority' if priority else 'start-ramp'
+        elif item['id'] in new_ids:
+            actions[item['id']] = 'stop-hold-ramp'
+    if used_step and not unlimited:
+        ramp_state['last_ramp_at'] = now
+    return actions
 
 
 def apply_rate_limits(total_speed_limit, current_qbt_speed, current_sab_speed, active_items, qbt_limit_override=None):
@@ -898,52 +1062,133 @@ def apply_rate_limits(total_speed_limit, current_qbt_speed, current_sab_speed, a
             log_error('[QBT] Limit update failed', exc)
 
 
-def qbt_toggle_torrents(active_hashes, all_items):
-    try:
-        session = qbt_login_session()
-    except Exception as exc:
-        log_error('[QBT] Failed to authenticate while applying queue decisions', exc)
+def qbt_apply_actions(items, actions, now):
+    """Send stops, starts and tag releases for qBittorrent, logging each with its reason."""
+    by_id = {item['id']: item for item in items if item['source'] == 'qbit'}
+    stops = [item_id for item_id, action in actions.items() if action.startswith('stop-') and item_id in by_id]
+    starts = [item_id for item_id, action in actions.items() if action.startswith('start-') and item_id in by_id]
+    releases = [item_id for item_id, item in by_id.items() if item.get('user_started')]
+    if not (stops or starts or releases):
         return
 
     try:
-        pause_hash_list = [item['id'] for item in all_items if item['source'] == 'qbit' and item['id'] not in active_hashes and not item['is_paused']]
-        resume_hash_list = [item['id'] for item in all_items if item['source'] == 'qbit' and item['id'] in active_hashes and item['is_paused'] and not item.get('is_manual_override') and not item.get('is_manual_pause')]
-
-        if pause_hash_list:
-            resp = session.post(f"{QBT_HOST}/api/v2/torrents/stop", data={'hashes': '|'.join(pause_hash_list)}, timeout=10)
+        session = qbt_login_session()
+        if stops:
+            hashes = '|'.join(stops)
+            session.post(f"{QBT_HOST}/api/v2/torrents/addTags", data={'hashes': hashes, 'tags': HELD_TAG}, timeout=10)
+            resp = session.post(f"{QBT_HOST}/api/v2/torrents/stop", data={'hashes': hashes}, timeout=10)
             if resp.status_code == 404:
-                session.post(f"{QBT_HOST}/api/v2/torrents/pause", data={'hashes': '|'.join(pause_hash_list)}, timeout=10)
-
-        if resume_hash_list:
-            resp = session.post(f"{QBT_HOST}/api/v2/torrents/start", data={'hashes': '|'.join(resume_hash_list)}, timeout=10)
+                session.post(f"{QBT_HOST}/api/v2/torrents/pause", data={'hashes': hashes}, timeout=10)
+        if starts:
+            hashes = '|'.join(starts)
+            resp = session.post(f"{QBT_HOST}/api/v2/torrents/start", data={'hashes': hashes}, timeout=10)
             if resp.status_code == 404:
-                session.post(f"{QBT_HOST}/api/v2/torrents/resume", data={'hashes': '|'.join(resume_hash_list)}, timeout=10)
+                session.post(f"{QBT_HOST}/api/v2/torrents/resume", data={'hashes': hashes}, timeout=10)
+        if starts or releases:
+            session.post(
+                f"{QBT_HOST}/api/v2/torrents/removeTags",
+                data={'hashes': '|'.join(starts + releases), 'tags': HELD_TAG},
+                timeout=10,
+            )
     except Exception as exc:
-        log_error('[QBT] Failed to pause/resume torrents', exc)
+        log_error('[QBT] Failed to start/stop torrents', exc)
+        return
 
-    global qbt_intended_states
-    now_time = time.time()
+    for item_id in stops:
+        qbt_recent_toggles[item_id] = (False, now)
+    for item_id in starts:
+        qbt_recent_toggles[item_id] = (True, now)
+    for verb, ids in (('stop', stops), ('start', starts), ('release', releases)):
+        for item_id in ids:
+            reason = actions.get(item_id, 'user-started')
+            log_message(
+                'INFO',
+                f"[QBT] {verb} id={item_id[:8]} tier={by_id[item_id].get('queue_tier', '-')} reason={reason}",
+            )
+
+
+def qbt_apply_torrent_limits(items, limits):
+    """Send per-torrent download limits that changed enough; returns the number sent."""
+    by_id = {item['id']: item for item in items if item['source'] == 'qbit'}
+    groups = {}
+    for item_id, wanted in limits.items():
+        if limit_needs_update(by_id[item_id].get('dl_limit', 0), wanted):
+            groups.setdefault(wanted, []).append(item_id)
+    if not groups:
+        return 0
+    try:
+        session = qbt_login_session()
+        for wanted, ids in groups.items():
+            session.post(
+                f"{QBT_HOST}/api/v2/torrents/setDownloadLimit",
+                data={'hashes': '|'.join(ids), 'limit': wanted},
+                timeout=10,
+            )
+    except Exception as exc:
+        log_error('[QBT] Failed to set per-torrent limits', exc)
+        return 0
+    changes = ' '.join(
+        f"{item_id[:8]}={'unlimited' if wanted == 0 else format_speed_limit_bytes(wanted)}"
+        for wanted, ids in groups.items() for item_id in ids
+    )
+    log_message('INFO', f'[QBT] Per-torrent limits: {changes}')
+    return sum(len(ids) for ids in groups.values())
+
+
+def log_queue_diagnostics(managed_items, all_items, actions, limits):
+    for index, item in enumerate(managed_items[:QUEUE_DIAGNOSTIC_MAX_ITEMS], start=1):
+        season, episode = item.get('priority', (999, 999))[:2]
+        parsed = f"tv:S{season:02}E{episode:02}" if item.get('is_tv') and episode < 999 else (
+            f"tv:S{season:02}pack" if item.get('is_tv') else 'movie'
+        )
+        title = f" title={json.dumps(str(item.get('name', ''))[:120], ensure_ascii=True)}"
+        remaining = item.get('remaining_bytes')
+        if item['source'] == 'sab':
+            state = 'sab'
+        elif item.get('is_paused'):
+            state = 'held'
+        else:
+            limit = limits.get(item['id'], item.get('dl_limit', 0))
+            state = 'limit=unlimited' if limit <= 0 else f'limit={format_speed_limit_bytes(limit)}'
+        finish = item.get('finish_seconds', float('inf'))
+        finish_str = '-' if finish == float('inf') else str(int(finish))
+        log_message(
+            'DEBUG',
+            f"[QUEUE] rank={index} source={item.get('source')} id={str(item.get('id', ''))[:8]} "
+            f"tier={item.get('queue_tier', '-')} {state} action={actions.get(item.get('id'), '-')} parsed={parsed} "
+            f"remaining_bytes={'unknown' if remaining is None else remaining} "
+            f"speed_bytes={item.get('current_speed', 0)} recent_bytes={int(item.get('recent_speed', 0) or 0)} "
+            f"finish_s={finish_str}{title}",
+        )
+    rows_written = min(len(managed_items), QUEUE_DIAGNOSTIC_MAX_ITEMS)
+    omitted = max(0, len(managed_items) - rows_written)
     for item in all_items:
-        if item['source'] == 'qbit':
-            if item.get('is_manual_pause'):
-                continue
+        if not item.get('is_manual_pause'):
+            continue
+        if rows_written >= QUEUE_DIAGNOSTIC_MAX_ITEMS:
+            omitted += 1
+            continue
+        title = f" title={json.dumps(str(item.get('name', ''))[:120], ensure_ascii=True)}"
+        log_message(
+            'DEBUG',
+            f"[QUEUE] rank=- source={item.get('source')} id={str(item.get('id', ''))[:8]} "
+            f"tier=manual-pause action=excluded{title}",
+        )
+        rows_written += 1
+    if omitted:
+        log_message('DEBUG', f'[QUEUE] omitted={omitted}')
 
-            h = item['id']
-            want_paused = h not in active_hashes
-            
-            # Only update the timestamp if Throttlarr is actively changing its mind,
-            # ensuring the 45-second grace period isn't infinitely reset.
-            if h not in qbt_intended_states or not isinstance(qbt_intended_states[h], dict) or qbt_intended_states[h]['paused'] != want_paused:
-                qbt_intended_states[h] = {'paused': want_paused, 'time': now_time}
 
 def rebalance_downloads():
-    global historical_peak_speed
+    global historical_peak_speed, nearly_done_keys, previous_rank, qbt_known_ids
 
     # Refresh the Prefetcharr signal before we decide which titles are actually hot.
     update_prefetch_shows()
 
     with queue_lock:
+        now = time.time()
         qbt_items = qbt_get_downloads()
+        qbt_check_queueing(qbt_items, now)
         sab_items = sab_get_downloads()
         all_items = qbt_items + sab_items
 
@@ -953,178 +1198,100 @@ def rebalance_downloads():
 
         if throttle_level == 0 and parse_size_to_bytes(FULL_SPEED) == 0:
             historical_peak_speed = max(historical_peak_speed, combined_current)
-            total_limit = float('inf')
+            stage_limit = float('inf')
         else:
-            total_limit = get_effective_total_speed()
+            stage_limit = get_effective_total_speed()
+        total_limit = effective_budget(stage_limit, now)
+        pool = historical_peak_speed if total_limit == float('inf') and historical_peak_speed > 0 else total_limit
+        limit_str = 'unlimited' if total_limit == float('inf') else f'{format_speed_limit_bytes(total_limit)}/s'
+
+        qbt_ids = {item['id'] for item in qbt_items}
+        new_ids = set() if qbt_known_ids is None else {
+            item['id'] for item in qbt_items if item['id'] not in qbt_known_ids and not item.get('is_paused')
+        }
+        qbt_known_ids = qbt_ids
 
         if not all_items:
             update_sab_speed_probe(0, 0, False, False, None)
             apply_rate_limits(total_limit, 0, 0, [], qbt_limit_override=None)
-            limit_str = 'unlimited' if total_limit == float('inf') else f'{format_speed_limit_bytes(total_limit)}/s'
             log_message(
                 'INFO',
                 f'[REBALANCE] stage={throttle_level} limit={limit_str} observed=0/s '
-                'items=0 ranked=0 active=0 cap_paused=0 manual_paused=0',
+                'items=0 ranked=0 started=0 held=0 manual_paused=0',
             )
             return
 
         for item in all_items:
             item['is_prefetch'] = is_prefetch_target(item, active_prefetch_shows)
+        update_speed_history(all_items, now)
+        nearly_done_keys = update_nearly_done(all_items, nearly_done_keys)
 
-        managed_items = queue_priority_order(all_items)
-        total_tv_size = sum(item.get('total_size', 0) or 0 for item in managed_items if item.get('is_tv'))
+        managed_items = queue_priority_order(all_items, nearly_done=nearly_done_keys, previous=previous_rank)
+        previous_rank = {item_key(item): index for index, item in enumerate(managed_items)}
 
-        qbt_sync_queue_order(managed_items)
+        observed = sum(item.get('smoothed_speed', 0) or 0 for item in all_items)
+        actions = plan_ramp(managed_items, new_ids, pool, observed, now)
+        for item in managed_items:
+            if item['source'] == 'qbit' and item['id'] in actions:
+                item['is_paused'] = actions[item['id']].startswith('stop-')
+        limits = plan_torrent_limits(managed_items, pool)
+
+        qbt_order = [item['id'] for item in managed_items if item['source'] == 'qbit']
+        if (
+            qbt_order != qbt_queue_sync_state['order']
+            and now - qbt_queue_sync_state['at'] >= QBT_QUEUE_SYNC_MIN_SECONDS
+        ):
+            qbt_queue_sync_state['at'] = now
+            if qbt_sync_queue_order([item for item in managed_items if item['source'] == 'qbit']):
+                qbt_queue_sync_state['order'] = qbt_order
         sab_sync_queue_order(managed_items)
 
-        active_items = []
-        active_bytes = 0
-        has_active_sab = False
-
-        if total_limit == float('inf'):
-            peak_str = format_speed_limit_bytes(historical_peak_speed) if historical_peak_speed > 0 else "Pending..."
-            limit_str = f"Unlimited (Peak: {peak_str})"
-        else:
-            limit_str = f"{format_speed_limit_bytes(total_limit)}/s"
-
-        item_actions = {}
-        active_fill_count = 0
-        cap_paused_count = 0
-        manual_paused_count = sum(bool(item.get('is_manual_pause')) for item in all_items)
-        for item in managed_items:
-            if item.get('is_manual_pause'):
-                item_actions[id(item)] = 'manual-pause'
-                continue
-
-            if not active_items:
-                active_items.append(item)
-                active_bytes += item['current_speed'] or 0
-                item_actions[id(item)] = 'active-top'
-                if item['source'] == 'sab': has_active_sab = True
-            elif item['source'] == 'sab' and has_active_sab:
-                active_items.append(item)
-                active_bytes += item['current_speed'] or 0
-                item_actions[id(item)] = 'sab-internal-queue'
-            elif total_limit != float('inf') and active_bytes >= (total_limit * 0.90):
-                cap_paused_count += 1
-                item_actions[id(item)] = 'auto-paused-cap'
-            elif active_fill_count >= MAX_FILLS:
-                cap_paused_count += 1
-                item_actions[id(item)] = 'auto-paused-queue-limit'
-            else:
-                active_items.append(item)
-                active_bytes += item['current_speed'] or 0
-                item_actions[id(item)] = 'active-fill'
-                active_fill_count += 1
-                if item['source'] == 'sab': has_active_sab = True
-
+        started_items = [item for item in managed_items if is_started(item)]
+        qbt_managed = [item for item in managed_items if item['source'] == 'qbit']
+        top_item = started_items[0] if started_items else None
+        top_label = f"{top_item['source']}:{str(top_item['id'])[:8]}" if top_item else 'none'
         current_str = (
             f"qbit:{format_speed_limit_bytes(qbt_current)}/s "
             f"sab:{format_speed_limit_bytes(sab_current)}/s "
             f"total:{format_speed_limit_bytes(combined_current)}/s"
         )
-        top_item = active_items[0] if active_items else None
-        top_label = f"{top_item['source']}:{str(top_item['id'])[:8]}" if top_item else 'none'
-        prefetch_count = sum(bool(item.get('is_prefetch')) for item in managed_items)
-        manual_count = sum(bool(item.get('is_manual_override')) for item in managed_items)
-        excluded_count = max(0, len(all_items) - len(managed_items))
+        pool_str = 'unlimited' if pool == float('inf') else f'{format_speed_limit_bytes(pool)}/s'
         log_message(
             'INFO',
-            f"[REBALANCE] stage={throttle_level} limit={limit_str} observed={current_str} "
-            f"peak={format_speed_limit_bytes(historical_peak_speed)}/s "
-            f"items={len(all_items)} ranked={len(managed_items)} active={len(active_items)} "
-            f"cap_paused={cap_paused_count} manual_paused={manual_paused_count} "
-            f"excluded={excluded_count} manual_resume={manual_count} prefetch={prefetch_count} "
-            f"tv_bytes={total_tv_size} top={top_label}",
+            f"[REBALANCE] stage={throttle_level} limit={limit_str} pool={pool_str} observed={current_str} "
+            f"items={len(all_items)} ranked={len(managed_items)} started={len(started_items)} "
+            f"held={sum(bool(item.get('is_paused')) for item in qbt_managed)} "
+            f"capped={sum(limit > 0 for limit in limits.values())} "
+            f"manual_paused={sum(bool(item.get('is_manual_pause')) for item in all_items)} "
+            f"nearly_done={len([item for item in managed_items if item['queue_tier'] == 'nearly-done'])} "
+            f"prefetch={sum(bool(item.get('is_prefetch')) for item in managed_items)} top={top_label}",
         )
 
         if QUEUE_DIAGNOSTICS:
-            first_normal_progress = next(
-                (
-                    index for index, item in enumerate(managed_items)
-                    if not item.get('is_manual_override')
-                    and not item.get('is_prefetch')
-                    and (item.get('completed_bytes', 0) or 0) > 0
-                ),
-                None,
-            )
-            for index, item in enumerate(managed_items[:QUEUE_DIAGNOSTIC_MAX_ITEMS], start=1):
-                if item.get('is_manual_override'):
-                    tier = 'manual-resume'
-                elif item.get('is_prefetch'):
-                    tier = 'prefetch'
-                elif (item.get('completed_bytes', 0) or 0) > 0:
-                    tier = 'in-progress'
-                elif first_normal_progress is not None and index - 1 < first_normal_progress:
-                    tier = 'early-finish'
-                elif item.get('is_tv'):
-                    tier = 'waiting-tv'
-                else:
-                    tier = 'waiting-movie'
-
-                season, episode = item.get('priority', (999, 999))[:2]
-                parsed = f"tv:S{season:02}E{episode:02}" if item.get('is_tv') and episode < 999 else (
-                    f"tv:S{season:02}pack" if item.get('is_tv') else 'movie'
-                )
-                title = f" title={json.dumps(str(item.get('name', ''))[:120], ensure_ascii=True)}"
-                remaining = item.get('remaining_bytes')
-                remaining_str = 'unknown' if remaining is None else str(remaining)
-                log_message(
-                    'DEBUG',
-                    f"[QUEUE] rank={index} source={item.get('source')} id={str(item.get('id', ''))[:8]} "
-                    f"tier={tier} action={item_actions.get(id(item), 'not-selected')} parsed={parsed} "
-                    f"completed_bytes={item.get('completed_bytes', 0)} remaining_bytes={remaining_str} "
-                    f"speed_bytes={item.get('current_speed', 0)}{title}",
-                )
-            rows_written = min(len(managed_items), QUEUE_DIAGNOSTIC_MAX_ITEMS)
-            omitted = max(0, len(managed_items) - rows_written)
-            for item in all_items:
-                if not item.get('is_manual_pause'):
-                    continue
-                if rows_written >= QUEUE_DIAGNOSTIC_MAX_ITEMS:
-                    omitted += 1
-                    continue
-                title = f" title={json.dumps(str(item.get('name', ''))[:120], ensure_ascii=True)}"
-                log_message(
-                    'DEBUG',
-                    f"[QUEUE] rank=- source={item.get('source')} id={str(item.get('id', ''))[:8]} "
-                    f"tier=manual-pause action=excluded{title}",
-                )
-                rows_written += 1
-            if omitted:
-                log_message('DEBUG', f'[QUEUE] omitted={omitted}')
-
-        active_qbt_hashes = {item['id'] for item in active_items if item['source'] == 'qbit'}
+            log_queue_diagnostics(managed_items, all_items, actions, limits)
 
         sab_active = any(
-            item['source'] == 'sab' and item['state'] == 'downloading' and not item['is_paused']
-            for item in sab_items
+            item['state'] == 'downloading' and not item['is_paused'] for item in sab_items
         )
-        qbt_active = (
-            not any(item.get('is_manual_override') for item in qbt_items)
-            and any(
-                item['source'] == 'qbit'
-                and item['state'] in {'downloading', 'forceddl'}
-                and not item['is_paused']
-                for item in qbt_items
-            )
+        qbt_active = any(
+            item['state'] in {'downloading', 'forceddl'} and not item['is_paused'] for item in qbt_items
         )
-        priority_source = active_items[0]['source'] if active_items else None
         qbt_limit_override = update_sab_speed_probe(
             qbt_current,
             sab_current,
             sab_active,
             qbt_active,
-            priority_source,
+            top_item['source'] if top_item else None,
         )
         apply_rate_limits(
             total_limit,
             qbt_current,
             sab_current,
-            active_items,
+            started_items,
             qbt_limit_override=qbt_limit_override,
         )
-        qbt_toggle_torrents(active_qbt_hashes, all_items)
+        qbt_apply_actions(managed_items, actions, now)
+        qbt_apply_torrent_limits(managed_items, limits)
 
 
 # Publicly exposed throttle state for the rest of the app. The logic intentionally refuses to

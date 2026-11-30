@@ -1,91 +1,132 @@
 # Download Queue Priority Policy
 
-This document defines the intended download ordering for Throttlarr. Treat it as
-the canonical behavior when changing queue classification, sorting, or
-rebalancing. The implementation may not yet satisfy every rule; update the code
-and regression tests to bring it into alignment.
+This document defines the intended download behavior for Throttlarr. Treat it as
+the canonical behavior when changing queue classification, sorting, or bandwidth
+control. The implementation may not yet satisfy every rule; update the code and
+regression tests to bring it into alignment.
+
+## Goal
+
+The active speed limit is a **budget**. Throttlarr fills it in ranked order: the
+top-ranked downloads get first claim, and whatever they cannot use (because they
+are dead, slow, or limited by their peers) goes to the next ones down.
+Bandwidth is what matters; Throttlarr does not count slots.
+
+Stopping a torrent drops its peers. On public torrents without DHT they come back
+only at the next tracker announce. So Throttlarr steers bandwidth with
+per-torrent download limits and does not stop torrents to make room.
 
 ## Eligibility
 
-- Completed and stale downloads are excluded from automatic ranking.
-- Manually paused downloads are excluded and must never be auto-resumed.
+- Completed downloads are excluded from ranking.
+- Downloads are managed until they finish, however old they are.
+- Manually paused downloads are excluded and never auto-resumed. In
+  qBittorrent, a stopped torrent without the `throttlarr-held` tag is a manual
+  pause. Throttlarr ignores that a stop or start it sent is still in progress for
+  45 seconds.
+- A magnet without metadata has an unknown size. It ranks last among downloads
+  with the same episode number and never counts as nearly done.
 
-## Priority Order
+## Ranking
 
-Apply these rules from top to bottom. A higher-priority rule wins over every
-lower-priority rule.
+Apply these rules from top to bottom.
 
-1. **Manual resume:** A download the user manually resumed receives the highest
-   priority.
-2. **Prefetcharr targets:** Matching titles in the prefetched season rank ahead
-   of normal downloads.
-   - In the prefetched season, only episode 1, episode 2, and recognized season
-     packs qualify. Episodes 3 and later fall back to normal TV priority.
-   - Eligible prefetched items rank episode 1, then episode 2, then the season
-     pack. The season pack is recognized by its season-pack episode value.
-   - Later seasons do not qualify solely because they are later than the prefetched
-     season.
-   - An unknown trigger season means eligible episode 1, episode 2, and season
-     pack items across seasons qualify. An unknown trigger episode does not
-     broaden the eligible episodes beyond those three cases.
-   - A Prefetcharr-targeted download remains in this tier while in progress.
-3. **Early-finish promotion:** A waiting download may move ahead of normal
-   in-progress work when completing it first is expected to finish sooner.
-   - A waiting movie may move ahead of the top-ranked normal in-progress
-     download when the movie's full size is less than that download's remaining
-     bytes.
-   - A waiting TV episode may move ahead of the top-ranked normal in-progress
-     TV episode when the waiting episode's full size is less than that episode's
-     remaining bytes.
-   - These promotions must not jump ahead of manual-resume or
-     Prefetcharr-targeted downloads. Re-evaluate them as the queue changes.
-4. **Other in-progress downloads:** Prioritize the smallest remaining amount
-   first.
-5. **Normal TV episodes:** Prefer newer seasons, then earlier episodes within
-   each season. Individual episodes rank before season packs.
-6. **Other waiting movies:** Movies not promoted by rule 3 follow normal TV;
-   sort smaller movies first.
-7. **Stable tie-breakers:** Use queue age, then source, then ID to keep equal
-   priority items in a deterministic order.
+1. **Nearly done:** a download that would finish within `NEARLY_DONE_MINUTES`
+   (default 5) at its recent speed. Recent speed is the best smoothed speed of
+   the last 10 minutes, so a download squeezed by lower rank still qualifies if it
+   was fast recently. A download with no recent speed never qualifies. Once in,
+   it stays until its estimate exceeds twice the threshold. Soonest finish first.
+2. **Prefetcharr targets:** episode 1, episode 2 and season packs in the
+   prefetched season, ordered episode 1, episode 2, season pack.
+   - The prefetched season is the season in a recent (6 hours) Prefetcharr
+     `Searching season num=N` line, attributed to the `title=` line logged just
+     before it. The season being watched does not qualify by itself, and
+     episode-ID searches are ignored.
+   - Episodes 3 and later and other seasons use the normal order.
+   - Titles match after lowercasing, dropping apostrophes and reducing other
+     punctuation to spaces.
+3. **Normal order**, by bucket:
+   1. Episode 1 of every show.
+   2. Episode 2 of every show.
+   3. Movies.
+   4. Episode 3, then episode 4, and so on.
+   5. Season packs.
 
-## Throughput Coordination
+   Season numbers and whether a download has started do not matter. Within a
+   bucket, fewer bytes left first (a waiting download counts its full size).
+   Two downloads in the same bucket swap places only when their bytes left differ
+   by more than 10%; otherwise the previous order stays.
+4. **Ties:** queue age, source, then ID.
 
-Priority ranking decides which downloads should get precedence; it does not
-predict or guarantee their completion times. Actual speeds are coordinated
-separately across SABnzbd and qBittorrent:
+Throttlarr cannot tell a requested download from a normal grab and does not try
+to.
 
-- Apply the configured aggregate speed limit across both clients rather than
-   allowing each client to independently consume the full limit.
-- Focus available bandwidth on downloads in ranked order. The highest-ranked
-   active download gets first claim on capacity; if it cannot use all the
-   available or historically observed throughput, let the next-ranked active
-   downloads use the remainder, continuing down the queue. Priority is a demand
-   order, not an exclusive reservation of bandwidth for one download.
-- Coordinate this cascade across SABnzbd and qBittorrent using each client's
-   observed throughput and aggregate speed limit. Synchronize the ranked order
-   to qBittorrent so its own queue favors the same downloads. SABnzbd remains
-   responsible for scheduling within its queue, with its speed limit applied at
-   the client level.
-- Treat limits and queue positions as coordination signals, not precise
-   per-download speed guarantees. Actual throughput varies, so re-evaluate the
-   active queue and client limits as downloads progress.
-- When SABnzbd is the highest-ranked active client and both clients are
-   downloading, periodically run a bounded throughput probe: compare four
-   rebalance samples at the normal qBittorrent allocation, four samples with
-   qBittorrent capped at 1 MiB/s, and four samples after restoring its normal
-   allocation. Samples must be at least 15 seconds apart. Keep the probe cap
-   while SABnzbd remains active only when the test average beats both surrounding
-   averages by at least 2 MiB/s and 10% of the baseline. Otherwise restore
-   normal allocation and wait 15 minutes before retrying. Apply the same
-   cooldown after service startup so a restart cannot immediately retrigger a
-   probe. Abort and restore normal allocation if the eligibility conditions
-   change. Never probe when a manual-resume override is active.
+## Bandwidth
+
+- **Budget:** the limit for the current throttle stage (`FULL_SPEED`,
+  `SOFT_THROTTLE_SPEED`, `HARD_THROTTLE_SPEED`). A lower limit applies at once
+  when playback starts; a higher one applies only after it has held for
+  `THROTTLE_RELEASE_MINUTES` (default 5). With `FULL_SPEED=0` the budget is the
+  highest combined speed observed.
+- **Cascade:** go through started downloads in ranked order. Each reserves the
+  larger of its smoothed speed and its recent speed. A torrent's limit is what
+  the downloads above it leave: unlimited for the top one, never below 50 KiB/s
+  so squeezed torrents keep their peers. A dead torrent reserves nothing, so the
+  next one gets its share. SABnzbd jobs take part in the cascade, but SABnzbd is
+  limited only at the client level.
+- When playback cuts the budget, lower-ranked downloads are squeezed first.
+- A per-torrent limit is resent only when it changes by more than 20%.
+- The client-level split between SABnzbd and qBittorrent and the SABnzbd probe
+  below still apply.
+
+## Ramp-up
+
+Throttlarr stops a torrent only to hold back part of a new batch.
+
+- New torrents start in ranked order. Up to `RAMP_STEP` (default 3) start, or
+  stay running if they arrived running, when the budget is less than 85% used and
+  the last ramp step is at least `RAMP_INTERVAL_SECONDS` (default 120) old. New
+  torrents not chosen are stopped and tagged `throttlarr-held`.
+- Held torrents start the same way, a step at a time, while the budget is
+  underused.
+- Nearly-done and Prefetcharr torrents start at once, whatever the budget.
+- With an unknown or unlimited budget, everything starts.
+- A started torrent is never stopped by Throttlarr.
+- When the user starts a held torrent, Throttlarr removes the tag and treats it
+  as started.
+- On service start, running torrents are not treated as new.
+- Every stop, start and release is logged as
+  `[QBT] stop|start|release id=... tier=... reason=...`.
+
+## Client Queues
+
+- qBittorrent's own queueing should not hold back torrents Throttlarr starts.
+  Disable it, or set its maximum active downloads high. Throttlarr warns hourly
+  when started torrents are in `queuedDL`.
+- When qBittorrent queueing is enabled, the ranked order is written to its queue
+  (`topPrio`) only when the order changed, at most every 5 minutes. The queue
+  position comes from the torrent's `priority` field.
+- SABnzbd remains responsible for scheduling within its queue; Throttlarr
+  reorders it to match the ranking.
+
+## SABnzbd Throughput Probe
+
+When SABnzbd is the highest-ranked started client and both clients are
+downloading, periodically run a bounded throughput probe: compare four rebalance
+samples at the normal qBittorrent allocation, four samples with qBittorrent
+capped at 1 MiB/s, and four samples after restoring its normal allocation.
+Samples must be at least 15 seconds apart. Keep the probe cap while SABnzbd
+remains active only when the test average beats both surrounding averages by at
+least 2 MiB/s and 10% of the baseline. Otherwise restore normal allocation and
+wait 15 minutes before retrying. Apply the same cooldown after service startup
+so a restart cannot immediately retrigger a probe. Abort and restore normal
+allocation if the eligibility conditions change.
 
 ## Implementation and Tests
 
-Prefetcharr matching needs both the trigger season and episode when available.
-Tests for queue changes should cover the relevant rule boundaries, including
-manual pauses and resumes, Prefetcharr trigger boundaries, season packs,
-early-finish promotions, stable ties, client queue-position synchronization,
-and shared-cap remainder allocation. Update this document and the tests when
-the intended policy changes.
+Tests for queue changes should cover the relevant rule boundaries: buckets,
+bytes-left ties and their margin, nearly-done entry, exit and dead downloads,
+Prefetcharr trigger boundaries, season packs, unknown sizes, manual pauses and
+user starts, the cascade, budget changes, ramp-up, client queue-position
+synchronization, and shared-cap remainder allocation. Update this document and
+the tests when the intended policy changes.

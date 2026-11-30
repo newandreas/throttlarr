@@ -6,9 +6,12 @@
   implementation already conforms.
 - Use `queue_priority_order()` as the single ranking path consumed by
   `rebalance_downloads()`; avoid parallel sorting logic in the rebalance loop.
-- Keep manual pauses ineligible and never auto-resume them, including in
-  transition-grace and stale-download rescue paths. Test those paths when they
-  change.
+- Bandwidth is steered with per-torrent limits (`plan_torrent_limits()`).
+  Throttlarr stops torrents only in `plan_ramp()`, to hold back new batches;
+  never stop a started torrent for bandwidth or ranking.
+- Keep manual pauses ineligible and never auto-resume them. A stopped torrent
+  without the `throttlarr-held` tag is a manual pause, except within the
+  toggle grace period. Test those paths when they change.
 - Queue tests should cover both ranking rules and the rebalance-to-client-order
   path. Patch `threading.Thread` when importing `app` in tests so its poller
   does not start.
