@@ -570,6 +570,7 @@ def qbt_get_downloads(now=None):
     A stopped torrent carrying HELD_TAG was stopped by Throttlarr (`is_paused`).
     A stopped torrent without it is a manual pause and is never resumed. A running
     torrent that still carries the tag was started by the user (`user_started`).
+    Returns None when qBittorrent cannot be read, which is not an empty queue.
     """
     now = int(time.time()) if now is None else now
     try:
@@ -579,7 +580,7 @@ def qbt_get_downloads(now=None):
         torrents = response.json()
     except Exception as exc:
         log_error('[QBT] Failed to fetch torrents', exc)
-        return []
+        return None
 
     for hash_id, (_, toggled_at) in list(qbt_recent_toggles.items()):
         if now - toggled_at > TOGGLE_GRACE_SECONDS:
@@ -1321,8 +1322,16 @@ def rebalance_downloads():
     with queue_lock:
         now = time.time()
         qbt_items = qbt_get_downloads()
-        qbt_check_queueing(qbt_items, now)
         sab_items = sab_get_downloads()
+        if qbt_items is None:
+            # Keep known ids, speed history and ranks: forgetting them would make every
+            # running torrent look new, and the ramp would stop it, on the next good poll.
+            total_limit = effective_budget(get_effective_total_speed(), now)
+            sab_current = sum(item['current_speed'] or 0 for item in sab_items)
+            apply_rate_limits(total_limit, 0, sab_current, [item for item in sab_items if is_started(item)])
+            log_message('INFO', '[REBALANCE] skipped: qBittorrent could not be read')
+            return
+        qbt_check_queueing(qbt_items, now)
         all_items = qbt_items + sab_items
 
         qbt_current = sum(item['current_speed'] or 0 for item in qbt_items)
@@ -1362,7 +1371,8 @@ def rebalance_downloads():
         managed_items = queue_priority_order(all_items, nearly_done=nearly_done_keys, previous=previous_rank)
         previous_rank = {item_key(item): index for index, item in enumerate(managed_items)}
 
-        observed = sum(item.get('smoothed_speed', 0) or 0 for item in all_items)
+        # A new torrent's own speed must not make the budget look full and hold it back.
+        observed = sum(item.get('smoothed_speed', 0) or 0 for item in all_items if item['id'] not in new_ids)
         actions = plan_ramp(managed_items, new_ids, pool, observed, now)
         for item in managed_items:
             if item['source'] == 'qbit' and item['id'] in actions:
@@ -1500,7 +1510,7 @@ def downloads_api():
         return jsonify({'error': 'unauthorized'}), 401
 
     with queue_lock:
-        downloads = qbt_get_downloads() + sab_get_downloads()
+        downloads = (qbt_get_downloads() or []) + sab_get_downloads()
 
     return jsonify({
         'updated_at': int(time.time()),

@@ -95,6 +95,10 @@ Throttlarr stops a torrent only to hold back part of a new batch.
 - When the user starts a held torrent, Throttlarr removes the tag and treats it
   as started.
 - On service start, running torrents are not treated as new.
+- When qBittorrent cannot be read, nothing is started, stopped or forgotten. Torrents
+  seen before the failure are not new after it.
+- The speed of new torrents does not count as budget use when deciding whether to
+  hold them.
 - Every stop, start and release is logged as
   `[QBT] stop|start|release id=... tier=... reason=...`.
 

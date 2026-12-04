@@ -80,6 +80,7 @@ class RebalanceHarness:
         self.limits = []
         self.orders = []
         self.output = StringIO()
+        self.qbt_down = False
         self.state = {
             "qbt_recent_toggles": {},
             "qbt_known_ids": None,
@@ -115,7 +116,7 @@ class RebalanceHarness:
             patch.object(app.time, "time", return_value=self.now),
             patch.object(app, "update_prefetch_shows"),
             patch.object(app, "active_prefetch_shows", self.prefetch_shows),
-            patch.object(app, "qbt_get_downloads", side_effect=lambda: [dict(i) for i in self.items if i["source"] == "qbit"]),
+            patch.object(app, "qbt_get_downloads", side_effect=lambda: None if self.qbt_down else [dict(i) for i in self.items if i["source"] == "qbit"]),
             patch.object(app, "sab_get_downloads", side_effect=lambda: [dict(i) for i in self.items if i["source"] == "sab"]),
             patch.object(app, "qbt_sync_queue_order", side_effect=lambda order: self.orders.append(names(order)) or True),
             patch.object(app, "sab_sync_queue_order"),
@@ -512,6 +513,38 @@ class RebalanceTests(unittest.TestCase):
         harness.cycle()
 
         self.assertFalse(any(action.startswith("stop-") for _, action in harness.actions))
+
+    def test_failed_qbittorrent_poll_does_not_stop_running_torrents(self):
+        items = [episode("Show", 2, number, current_speed=2 * MB) for number in range(1, 15)]
+        for failed_first in (True, False):
+            with self.subTest(failed_first=failed_first):
+                harness = RebalanceHarness([dict(item) for item in items])
+                if not failed_first:
+                    harness.cycle()
+                history = dict(harness.state["speed_history"])
+                harness.qbt_down = True
+                harness.cycle()
+                self.assertEqual(harness.state["speed_history"], history)
+                harness.qbt_down = False
+                harness.cycle()
+
+                self.assertFalse(any(action.startswith("stop-") for _, action in harness.actions))
+
+    def test_new_torrent_is_not_held_because_of_its_own_speed(self):
+        harness = RebalanceHarness([episode("Dead", 1, 1)], stage_limit=45 * MB)
+        harness.cycle()
+        harness.items.append(make_item("Fast movie", total=500 * GB, current_speed=44 * MB))
+        harness.cycle()
+
+        self.assertEqual(harness.actions, [])
+
+    def test_new_torrent_is_held_when_others_fill_the_budget(self):
+        harness = RebalanceHarness([make_item("Running movie", total=500 * GB, current_speed=44 * MB)], stage_limit=45 * MB)
+        harness.cycle()
+        harness.items.append(episode("Show", 1, 5, total=500 * GB, current_speed=1 * MB))
+        harness.cycle()
+
+        self.assertEqual(harness.actions, [("Show S01E05", "stop-hold-ramp")])
 
     def test_queue_order_sync_is_rate_limited(self):
         items = [episode("Show", 2, 2), episode("Show", 2, 1)]
