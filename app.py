@@ -1499,6 +1499,12 @@ def sync_with_tracearr():
         time.sleep(TRACEARR_SYNC_INTERVAL)
 
 
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Lightweight liveness check for container healthchecks."""
+    return jsonify({'status': 'ok'}), 200
+
+
 @app.route('/api/downloads', methods=['GET'])
 def downloads_api():
     """Return read-only normalized queue state for internal consumers."""

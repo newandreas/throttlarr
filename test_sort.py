@@ -807,5 +807,16 @@ class ThrottleTransitionTests(unittest.TestCase):
         self.rebalance.assert_called_once_with()
 
 
+class HealthEndpointTests(unittest.TestCase):
+    def test_health_endpoint_returns_ok_without_token(self):
+        client = app.app.test_client()
+        for token in ("", "configured-secret"):
+            with self.subTest(token_configured=bool(token)):
+                with patch.object(app, "THROTTLARR_API_TOKEN", token):
+                    response = client.get("/health")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json(), {"status": "ok"})
+
+
 if __name__ == "__main__":
     unittest.main()
