@@ -1,42 +1,60 @@
 services:
   throttlarr:
+    # Or pin a specific release tag such as ghcr.io/newandreas/throttlarr:v2.0.0
     image: ghcr.io/newandreas/throttlarr:latest
     container_name: throttlarr
     restart: unless-stopped
-    # Use internal docker networking (no ports exposed) if Plex/Jellyfin/Emby are in the same network
+    # Keep on an internal Docker network (no host ports exposed) when Plex, Jellyfin,
+    # Emby, Tracearr, and download clients share the Docker network.
     # ports:
-    #   - "5000:5000" 
+    #   - "5000:5000"
     environment:
-      # qBittorrent Config
-      - QB_HOST=torrent:8080 # Service name or http://IP:PORT
+      - TZ=${TZ:-UTC}
+
+      # qBittorrent (turn off torrent queueing in qBittorrent, or raise max active downloads)
+      - QB_HOST=torrent:8080
       - QB_USER=${QB_USER}
       - QB_PASS=${QB_PASS}
 
-      # SABnzbd Config
-      - SAB_HOST=sabnzbd:1337
-      - SAB_API_KEY=${SAB_API_KEY}
+      # SABnzbd (optional — leave SAB_API_KEY empty to manage qBittorrent only)
+      - SAB_HOST=sabnzbd:8080
+      - SAB_API_KEY=${SAB_API_KEY:-}
 
-      # Tracearr Config
+      # Tracearr (recommended — leave TRACEARR_TOKEN empty to rebalance queues without stream throttling)
       - TRACEARR_URL=tracearr:3000
-      - TRACEARR_TOKEN=${TRACEARR_API_KEY}
-      - TRACEARR_SYNC_INTERVAL=20 # How often to poll Tracearr in seconds (default: 20)
+      - TRACEARR_TOKEN=${TRACEARR_API_KEY:-}
+      - TRACEARR_SYNC_INTERVAL=20
 
-      # Multi-Stage Speed Limits
-      - FULL_SPEED=0              # Max bandwidth when idle (0 = unlimited)
-      - SOFT_THROTTLE_SPEED=45M   # Speed limit for standard streams
-      - HARD_THROTTLE_SPEED=30M   # Speed limit for heavy network loads
-      
-      # Escalation Triggers
-      - HARD_THROTTLE_STREAMS=4   # Number of concurrent streams to trigger a Hard Throttle
-      - HARD_THROTTLE_BITRATE=40000 # Bitrate in Kbps to trigger a Hard Throttle (e.g., 40000 = 40 Mbps)
-      
-      # Prefetcharr VIP Integration
-      - PREFETCHARR_LOGS_DIR=/prefetcharr_logs
-      - QUEUE_DIAGNOSTICS=0 # Set to 1 for up to 12 ranked rows with titles per rebalance
-      - TZ=${TZ:-UTC}
-    volumes:
-      # Mount the parent prefetcharr log directory as Read-Only to enable VIP queue priority
-      - /opt/appdata/prefetcharr/logs:/prefetcharr_logs:ro
-    depends_on:
-      tracearr:
-        condition: service_healthy
+      # Multi-stage bandwidth budgets (0 = unlimited)
+      - FULL_SPEED=0
+      - SOFT_THROTTLE_SPEED=30M
+      - HARD_THROTTLE_SPEED=5M
+
+      # Hard-throttle triggers and release delay
+      - HARD_THROTTLE_STREAMS=2
+      - HARD_THROTTLE_BITRATE=20000
+      - THROTTLE_RELEASE_MINUTES=5
+
+      # Queue ranking and batch ramp-up
+      - NEARLY_DONE_MINUTES=5
+      - RAMP_STEP=3
+      - RAMP_INTERVAL_SECONDS=120
+
+      # Prefetcharr log integration (optional — uncomment with the volume mount below)
+      # - PREFETCHARR_LOGS_DIR=/prefetcharr_logs
+
+      # Optional read-only /api/downloads endpoint and diagnostic logging
+      - THROTTLARR_API_TOKEN=${THROTTLARR_API_TOKEN:-}
+      - QUEUE_DIAGNOSTICS=0
+    # volumes:
+    #   - /opt/appdata/prefetcharr/logs:/prefetcharr_logs:ro
+    # Uncomment if Tracearr is defined in the same Compose file:
+    # depends_on:
+    #   tracearr:
+    #     condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/health > /dev/null || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 15s

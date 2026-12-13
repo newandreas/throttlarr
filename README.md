@@ -1,241 +1,309 @@
 # Throttlarr
 
-Throttlarr is a Python service that manages download bandwidth for qBittorrent and SABnzbd. It watches **Plex**, **Jellyfin**, and **Emby** activity through webhooks and [Tracearr](https://github.com/connorgallopo/Tracearr), then adjusts the queue and speed limits so active streams keep buffer-free playback while background downloads stay under control.
+A bandwidth-budget and priority queue manager for **qBittorrent** and **SABnzbd** that keeps **Plex**, **Jellyfin**, and **Emby** streams buffer-free while finishing the right episodes first.
+
+[![Release](https://img.shields.io/github/v/release/newandreas/throttlarr)](https://github.com/newandreas/throttlarr/releases/latest)
+[![CI & Docker Publish](https://github.com/newandreas/throttlarr/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/newandreas/throttlarr/actions/workflows/docker-publish.yml)
+[![GHCR](https://img.shields.io/badge/ghcr.io-newandreas%2Fthrottlarr-blue?logo=docker)](https://github.com/newandreas/throttlarr/pkgs/container/throttlarr)
+[![License](https://img.shields.io/github/license/newandreas/throttlarr)](LICENSE)
 
 > [!CAUTION]
-> This app was coded with the help of LLMs, I am not a professional coder. Don't trust the app to be safe enough to expose to the internet.
+> Throttlarr is written with LLM assistance by a hobbyist developer and has not been security-hardened for public exposure. Run it only on an internal Docker network without publishing port `5000` to the internet.
 
 ---
 
-## 🛠️ Features
+## Architecture
 
-* **Instant Response:** Uses media-server webhooks to start soft throttling the moment playback begins.
-* **Tracearr Sync:** Polls Tracearr on a configurable interval so throttling stays in sync with active streams, even when a webhook is missed.
-* **Prefetcharr Priority:** Scans recent Prefetcharr logs for season searches and prioritizes episode 1, episode 2, and the season pack in the searched season.
-* **Bandwidth Cascade:** Treats the speed limit as a budget filled in ranked order. Lower-ranked torrents get per-torrent limits so the top ones get first claim, and dead or slow torrents leave their share to the next ones. Torrents are never stopped to make room.
-* **Nearly Done First:** A download that would finish within a few minutes at its recent speed jumps to the top.
-* **Ramp-Up:** New batches start a few torrents at a time, in ranked order, while the budget is underused.
-* **Manual Pause Respect:** Torrents you stop yourself are left alone and never resumed.
-* **SAB Throughput Probe:** When SABnzbd has priority, briefly reduces qBittorrent speed and compares before/during/after SAB rates. It retains the lower qBittorrent cap only when the sustained SAB improvement is confirmed.
-* **Scalable:** Supports 1, 2, or 100 media servers. If you have multiple Plex, Jellyfin, or Emby instances, Tracearr aggregates them all into one stream count.
+```mermaid
+flowchart LR
+    MS["Plex / Jellyfin / Emby (optional webhooks)"] -->|"/plex, /jellyfin, /emby"| T["Throttlarr"]
+    TR["Tracearr (stream polling)"] -->|"GET /api/v1/public/streams"| T
+    PF["Prefetcharr Logs (optional RO mount)"] -->|"Searching season num=N"| T
+    T -->|"Per-torrent limits, ramp-up, queue order"| QB["qBittorrent"]
+    T -->|"Speed limit, queue order, throughput probe"| SAB["SABnzbd"]
+    API["External Monitors / Scripts"] -->|"GET /api/downloads, /health"| T
+```
 
-## 📦 Deployment
+---
+
+## Features
+
+* **Multi-Stage Throttling:** Switches between idle, soft-throttle, and hard-throttle speed budgets using instant media-server webhooks and periodic [Tracearr](https://github.com/connorgallopo/Tracearr) stream polling.
+* **Bandwidth-Budget Cascade:** Treats the active speed limit as a budget filled in ranked order. Each torrent receives a per-torrent limit from what higher-ranked downloads leave behind, so dead or slow torrents automatically pass spare bandwidth down the queue without stopping started torrents.
+* **Episode-First & Nearly-Done Ranking:** Promotes downloads that will finish within `NEARLY_DONE_MINUTES`, followed by Prefetcharr early-season items, then episode 1s, episode 2s, movies, episode 3+, and season packs.
+* **Batch Ramp-Up & Manual Pause Respect:** Starts large new batches `RAMP_STEP` torrents at a time while the budget is underused, tags held torrents with `throttlarr-held`, and leaves manually paused torrents untouched.
+* **Prefetcharr Integration:** Reads recent Prefetcharr `Searching season num=N` log lines and boosts episode 1, episode 2, and the season pack for that searched season.
+* **Dual-Client Sharing & SABnzbd Probe:** Splits the combined bandwidth budget between qBittorrent and SABnzbd, syncs queue order on both clients, and probes whether capping qBittorrent unlocks higher SABnzbd throughput.
+* **Read-Only API & Healthcheck:** Exposes an optional token-authenticated `/api/downloads` JSON snapshot and an unauthenticated `/health` endpoint.
+* **Multi-Server Scale:** Supports any number of Plex, Jellyfin, and Emby instances aggregated through a single Tracearr deployment.
+
+---
+
+## How It Works
+
+### Throttle stages
+
+| Stage | Condition | Active Budget | Activation & Release |
+|---|---|---|---|
+| **Stage 0 (Idle)** | 0 active playing streams | `FULL_SPEED` (default `0` = unlimited) | Applies only after `THROTTLE_RELEASE_MINUTES` without a lower stage |
+| **Stage 1 (Soft)** | >= 1 active stream below hard thresholds | `SOFT_THROTTLE_SPEED` (default `30M`) | Starts immediately on webhook or Tracearr poll; Tracearr can downgrade Stage 2 to Stage 1 |
+| **Stage 2 (Hard)** | Streams >= `HARD_THROTTLE_STREAMS` or max bitrate >= `HARD_THROTTLE_BITRATE` | `HARD_THROTTLE_SPEED` (default `5M`) | Applied by Tracearr polling; webhooks never downgrade Stage 2 |
+
+Lower bandwidth budgets take effect immediately when playback starts so streams stay smooth. Raising the budget back up waits for `THROTTLE_RELEASE_MINUTES` (default `5` minutes) so brief pauses or episode transitions do not thrash speeds.
+
+### Queue ranking
+
+Completed downloads and manually paused items are excluded; everything else stays managed until it finishes:
+
+1. **Nearly done:** Downloads estimated to finish within `NEARLY_DONE_MINUTES` (default `5`) at their recent speed (best EWMA smoothed speed in the last 10 minutes), soonest first. Dead downloads never qualify, and hysteresis keeps items in this tier until their estimate exceeds twice the threshold.
+2. **Prefetcharr targets:** Episode 1, episode 2, and the season pack of a season matched in a recent (6-hour) Prefetcharr `Searching season num=N` log line.
+3. **Normal order (buckets):** Episode 1 of every show -> Episode 2 of every show -> Movies -> Episode 3, 4, ... -> Season packs. Within a bucket, fewer bytes remaining ranks first, with a 10% tie margin so closely matched downloads do not swap every cycle. Magnets without resolved metadata rank last within their bucket and never count as nearly done.
+4. **Ties:** Queue age (`added_on`), source (`qbit` / `sab`), then item ID.
+
+### Bandwidth cascade & batch ramp-up
+
+* **Per-torrent limits, not slots:** Throttlarr walks started downloads in ranked order. Each reserves the larger of its current smoothed speed and recent peak speed, and every torrent receives a per-torrent download limit equal to what higher-ranked items leave (unlimited for the top item, floored at `50 KiB/s` so lower torrents keep their peers). Limits are resent to qBittorrent only when they change by more than 20%.
+* **Unknown `FULL_SPEED` (`0`):** When idle with `FULL_SPEED=0`, Throttlarr tracks the highest combined download speed observed (`historical_peak_speed`) as the reference pool.
+* **Batch ramp-up:** Torrents are stopped only when a new batch arrives. Throttlarr keeps `RAMP_STEP` (default `3`) new torrents running immediately if the budget is under 85% used and `RAMP_INTERVAL_SECONDS` (default `120`) have passed since the last ramp step, or if they qualify as nearly-done or Prefetcharr targets. Remaining new torrents are stopped and tagged `throttlarr-held`, then released a step at a time as budget headroom opens.
+* **Manual controls respected:** Started torrents are never stopped for bandwidth or ranking. A stopped torrent without `throttlarr-held` is treated as a manual pause and never resumed; if you manually start a held torrent in qBittorrent, Throttlarr removes `throttlarr-held` and keeps it running.
+
+### Dual-client sharing & SABnzbd throughput probe
+
+* **Client-level pool sharing:** The highest-ranked active client receives the full stage budget, and the other client receives remaining unused bandwidth (with a `1 KiB/s` minimum floor).
+* **Queue order sync:** Throttlarr reorders SABnzbd's queue to match the ranking and syncs qBittorrent's queue order (`topPrio`) when it changes, at most once every 5 minutes (skipping when qBittorrent queueing is off).
+* **Bounded SABnzbd probe:** When SABnzbd is the highest-ranked active client and both clients are downloading, Throttlarr runs a 3-phase probe (4 samples each at normal allocation, a `1 MiB/s` qBittorrent cap, and restored normal allocation, spaced >= 15 seconds apart). The `1 MiB/s` qBittorrent cap stays active until SABnzbd finishes only if SABnzbd's test average beats both surrounding averages by at least `2 MiB/s` and `10%`. Otherwise normal allocation is restored with a 15-minute cooldown (the same cooldown applies after startup).
+
+For the canonical specification, see [docs/queue-priority.md](docs/queue-priority.md) and [GLOSSARY.md](GLOSSARY.md).
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+* **qBittorrent** and/or **SABnzbd** reachable on the same Docker network (or via host/LAN URL).
+* **Tracearr** (recommended) for accurate stream counts, bitrates, and downgrade detection. Without `TRACEARR_TOKEN`, Throttlarr still manages queue ranking and bandwidth cascade at `FULL_SPEED`.
+* **Optional:** Plex, Jellyfin, or Emby webhooks for instant soft-throttle response, and a read-only mount of Prefetcharr's log directory.
 
 ### Docker Compose
 
-```yaml
-services:
-  throttlarr:
-    image: ghcr.io/newandreas/throttlarr:latest
-    container_name: throttlarr
-    restart: unless-stopped
-    # Use internal docker networking (no ports exposed) if Plex/Jellyfin are in the same network
-    # ports:
-    #   - "5000:5000" 
-    environment:
-      # qBittorrent Config
-      - QB_HOST=torrent:8080 # Service name or http://IP:PORT
-      - QB_USER=${QB_USER}
-      - QB_PASS=${QB_PASS}
+1. Copy [.env.example](.env.example) to `.env` and fill in your credentials:
 
-      # SABnzbd Config
-      - SAB_HOST=sabnzbd:1337
-      - SAB_API_KEY=${SAB_API_KEY}
+   ```bash
+   cp .env.example .env
+   ```
 
-      # Tracearr Config
-      - TRACEARR_URL=tracearr:3000
-      - TRACEARR_TOKEN=${TRACEARR_API_KEY}
-      - TRACEARR_SYNC_INTERVAL=300 # How often to poll Tracearr in seconds (default: 300)
+2. Use [docker-compose.yml](docker-compose.yml):
 
-      # Multi-Stage Speed Limits
-      - FULL_SPEED=0              # Max bandwidth when idle (0 = unlimited)
-      - SOFT_THROTTLE_SPEED=45M   # Speed limit for standard streams
-      - HARD_THROTTLE_SPEED=30M   # Speed limit for heavy network loads
-      
-      # Escalation Triggers
-      - HARD_THROTTLE_STREAMS=4   # Number of concurrent streams to trigger a Hard Throttle
-      - HARD_THROTTLE_BITRATE=40000 # Bitrate in Kbps to trigger a Hard Throttle (e.g., 40000 = 40 Mbps)
-      
-      # Prefetcharr VIP Integration
-      - PREFETCHARR_LOGS_DIR=/prefetcharr_logs
-      - QUEUE_DIAGNOSTICS=0 # Set to 1 for up to 12 ranked rows with titles per rebalance
+   ```yaml
+   services:
+     throttlarr:
+       # Or pin a specific release tag such as ghcr.io/newandreas/throttlarr:v2.0.0
+       image: ghcr.io/newandreas/throttlarr:latest
+       container_name: throttlarr
+       restart: unless-stopped
+       # Keep on an internal Docker network (no host ports exposed) when Plex, Jellyfin,
+       # Emby, Tracearr, and download clients share the Docker network.
+       # ports:
+       #   - "5000:5000"
+       environment:
+         - TZ=${TZ:-UTC}
 
-      # Bandwidth control (turn off qBittorrent torrent queueing, or set its max active downloads high)
-      - NEARLY_DONE_MINUTES=5      # Finishes within this at its recent speed -> ranks first
-      - RAMP_STEP=3                # New torrents started per ramp step
-      - RAMP_INTERVAL_SECONDS=120  # Minimum time between ramp steps
-      - THROTTLE_RELEASE_MINUTES=5 # Wait this long after playback before raising the budget again
-    volumes:
-      # Mount the parent prefetcharr log directory as Read-Only to enable VIP queue priority
-      - /opt/appdata/prefetcharr/logs:/prefetcharr_logs:ro
-    depends_on:
-      tracearr:
-        condition: service_healthy
+         # qBittorrent (turn off torrent queueing in qBittorrent, or raise max active downloads)
+         - QB_HOST=torrent:8080
+         - QB_USER=${QB_USER}
+         - QB_PASS=${QB_PASS}
 
-```
+         # SABnzbd (optional — leave SAB_API_KEY empty to manage qBittorrent only)
+         - SAB_HOST=sabnzbd:8080
+         - SAB_API_KEY=${SAB_API_KEY:-}
 
-### Example `.env` file
+         # Tracearr (recommended — leave TRACEARR_TOKEN empty to rebalance queues without stream throttling)
+         - TRACEARR_URL=tracearr:3000
+         - TRACEARR_TOKEN=${TRACEARR_API_KEY:-}
+         - TRACEARR_SYNC_INTERVAL=20
 
-```ini
-# qBittorrent
-QB_USER=admin
-QB_PASS=your_password_here
+         # Multi-stage bandwidth budgets (0 = unlimited)
+         - FULL_SPEED=0
+         - SOFT_THROTTLE_SPEED=30M
+         - HARD_THROTTLE_SPEED=5M
 
-# SABnzbd
-SAB_API_KEY=your_32_char_api_key
+         # Hard-throttle triggers and release delay
+         - HARD_THROTTLE_STREAMS=2
+         - HARD_THROTTLE_BITRATE=20000
+         - THROTTLE_RELEASE_MINUTES=5
 
-# Tracearr
-TRACEARR_API_KEY=trr_pub_your_token
+         # Queue ranking and batch ramp-up
+         - NEARLY_DONE_MINUTES=5
+         - RAMP_STEP=3
+         - RAMP_INTERVAL_SECONDS=120
 
-```
+         # Prefetcharr log integration (optional — uncomment with the volume mount below)
+         # - PREFETCHARR_LOGS_DIR=/prefetcharr_logs
 
-Run the container:
+         # Optional read-only /api/downloads endpoint and diagnostic logging
+         - THROTTLARR_API_TOKEN=${THROTTLARR_API_TOKEN:-}
+         - QUEUE_DIAGNOSTICS=0
+       # volumes:
+       #   - /opt/appdata/prefetcharr/logs:/prefetcharr_logs:ro
+       # Uncomment if Tracearr is defined in the same Compose file:
+       # depends_on:
+       #   tracearr:
+       #     condition: service_healthy
+       healthcheck:
+         test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/health > /dev/null || exit 1"]
+         interval: 60s
+         timeout: 10s
+         retries: 3
+         start_period: 15s
+   ```
 
-```bash
-docker compose up -d
+3. Start the container:
 
-```
+   ```bash
+   docker compose up -d
+   ```
 
 ---
 
-## 🔧 Configuration
+## Environment Variables Reference
 
-### Queue priority and bandwidth
+| Variable | Default in Code | Units / Format | Description |
+|---|---|---|---|
+| `QB_HOST` | `torrent:8080` | Hostname, `host:port`, or URL | qBittorrent WebUI endpoint (`http://` is added if omitted) |
+| `QB_USER` | `user` | String | qBittorrent WebUI username |
+| `QB_PASS` | `password` | String | qBittorrent WebUI password |
+| `SAB_HOST` | `sabnzbd:8080` | Hostname, `host:port`, or URL | SABnzbd endpoint (`http://` is added if omitted) |
+| `SAB_API_KEY` | `""` (disabled) | String | SABnzbd API key; leave empty to disable SABnzbd control |
+| `TRACEARR_URL` | `tracearr:3000` | Hostname, `host:port`, or URL | Tracearr endpoint (`http://` is added if omitted) |
+| `TRACEARR_TOKEN` | `""` (disabled) | String | Tracearr public API bearer token; leave empty to skip stream polling |
+| `TRACEARR_SYNC_INTERVAL` | `20` | Seconds | Tracearr poll and queue rebalance loop interval (`300` on invalid integer) |
+| `FULL_SPEED` | `0` | Speed (`0`, `K`, `M`, `G`, bytes/s) | Budget when idle (`0` = unlimited) |
+| `SOFT_THROTTLE_SPEED` | `30M` | Speed (`0`, `K`, `M`, `G`, bytes/s) | Budget during Stage 1 (soft throttle) |
+| `HARD_THROTTLE_SPEED` | `5M` | Speed (`0`, `K`, `M`, `G`, bytes/s) | Budget during Stage 2 (hard throttle) |
+| `HARD_THROTTLE_STREAMS` | `2` | Integer count | Concurrent playing streams required to trigger Stage 2 |
+| `HARD_THROTTLE_BITRATE` | `20000` | Kbps | Stream bitrate threshold to trigger Stage 2 (e.g., `20000` = 20 Mbps) |
+| `THROTTLE_RELEASE_MINUTES` | `5` | Minutes (`>= 0`) | Time a higher budget must hold before replacing a lower budget |
+| `NEARLY_DONE_MINUTES` | `5` | Minutes (`>= 1`) | ETA threshold (at recent speed) to promote downloads to top priority |
+| `RAMP_STEP` | `3` | Integer (`>= 1`) | Max new or held torrents started per ramp interval |
+| `RAMP_INTERVAL_SECONDS` | `120` | Seconds (`>= 20`) | Minimum interval between batch ramp-up steps |
+| `PREFETCHARR_LOGS_DIR` | `""` (disabled) | Container path | Mounted Prefetcharr log directory scanned once per minute |
+| `THROTTLARR_API_TOKEN` | `""` (disabled) | String | Secret sent via `X-Throttlarr-Token` to enable `GET /api/downloads` |
+| `QUEUE_DIAGNOSTICS` | `0` | `0` / `1` (`true`/`yes`/`on`) | Logs up to 12 `[QUEUE]` diagnostic rows with titles per rebalance |
+| `TZ` | `UTC` | IANA timezone | Container timezone used by Docker Compose |
 
-See the [download queue priority policy](docs/queue-priority.md) for the full
-rules and development guidance.
+---
 
-Completed downloads are excluded; everything else is managed until it finishes.
-Torrents you stop yourself are never resumed. Throttlarr marks torrents it holds
-back with the `throttlarr-held` qBittorrent tag; a stopped torrent without that
-tag counts as a manual pause.
+## Client & Media Server Setup
 
-Ranking, highest first:
+### qBittorrent
 
-1. **Nearly done:** would finish within `NEARLY_DONE_MINUTES` at its recent speed (the best smoothed speed in the last 10 minutes). Dead downloads never qualify.
-2. **Prefetcharr targets:** episode 1, episode 2, then the season pack of the season in a recent Prefetcharr `Searching season num=N` line.
-3. **Normal order:** episode 1 of every show, then episode 2, then movies, then episode 3, 4, and so on, then season packs. Within each group, fewer bytes left first; two downloads swap only when that differs by more than 10%.
-4. **Ties:** queue age, source, then ID.
+* **Turn off torrent queueing (recommended):** In qBittorrent **Settings -> BitTorrent**, uncheck **Torrent Queueing**, or set **Maximum active downloads** high enough that qBittorrent does not hold back torrents Throttlarr starts. If torrents sit in `queuedDL`, Throttlarr logs an hourly warning.
+* **Understanding `throttlarr-held`:** Torrents held back during a batch ramp-up receive the `throttlarr-held` tag and are stopped. Torrents stopped without `throttlarr-held` are treated as manual pauses and are never resumed. Starting a `throttlarr-held` torrent yourself removes the tag and keeps it running.
 
-The active speed limit is the budget. Each started download, in ranked order,
-reserves what it uses (or recently used); each torrent is limited to what the
-ones above it leave, never below 50 KiB/s. When playback starts the budget drops
-at once, squeezing the lowest-ranked downloads first; it rises again only
-after `THROTTLE_RELEASE_MINUTES` without the lower limit. Throttlarr stops
-torrents only to hold back part of a new batch (`RAMP_STEP` at a time,
-every `RAMP_INTERVAL_SECONDS`, while less than 85% of the budget is used).
-Nearly-done and Prefetcharr torrents start at once. Every stop, start and
-release is logged as `[QBT] stop|start|release id=... tier=... reason=...`.
+### SABnzbd
 
-Throttlarr also splits the aggregate limit between qBittorrent and SABnzbd,
-writes the ranked order to qBittorrent's queue at most every 5 minutes when it
-changed, and reorders SABnzbd's queue. When SABnzbd is first and both clients
-are active, Throttlarr performs a bounded production probe: four samples each at
-normal allocation, a 1 MiB/s qBittorrent cap, and restored normal allocation.
-Samples are at least 15 seconds apart. If SABnzbd is at least 2 MiB/s and 10%
-faster than both surrounding averages, the lower qBittorrent cap remains until
-SABnzbd becomes inactive; otherwise, normal allocation resumes and another
-probe waits 15 minutes. The same cooldown applies after service startup. A
-probe is aborted if SABnzbd loses priority or either client becomes inactive.
+> [!IMPORTANT]
+> Because Throttlarr connects to SABnzbd over Docker's internal DNS name, add that hostname to SABnzbd's whitelist:
+> 1. Open SABnzbd **Settings -> General**.
+> 2. Switch to **Advanced View** (top right).
+> 3. Add `sabnzbd` (or your configured `SAB_HOST` hostname) to **Host Whitelist** (for example: `sabnzbd.example.com, sabnzbd`) and save.
 
-### Troubleshooting logs
+### Webhooks (optional)
 
-Each rebalance logs a UTC summary with the throttle stage, observed speeds,
-queue counts, top item ID, and requested SABnzbd/qBittorrent limits. For a
-temporary ranked-item trace, set `QUEUE_DIAGNOSTICS=1`, restart Throttlarr,
-reproduce the behavior, then collect recent logs with:
+Webhooks trigger Stage 1 (soft throttle) the instant playback starts or resumes. Tracearr polling handles stream stops, stream counts, bitrate thresholds, and downgrades.
+
+#### Jellyfin
+
+1. Open **Dashboard -> Plugins** and install the **Webhook** plugin (restart Jellyfin if prompted).
+2. Open **Webhook -> Settings** and click **Add Generic Destination**.
+3. Set **Webhook Url** to `http://throttlarr:5000/jellyfin`.
+4. Under **Notification Type**, select **Playback Start** and **Playback Unpause**.
+5. Set the **Template** to:
+
+   ```json
+   {
+     "NotificationType": "{{NotificationType}}"
+   }
+   ```
+
+6. Save.
+
+#### Emby
+
+> [!NOTE]
+> Native Webhooks in Emby typically require Emby Premiere.
+
+1. Open **Settings -> Server -> Webhooks** and click **Add Webhook**.
+2. Set **URL** to `http://throttlarr:5000/emby` and **Data Format** to `application/json`.
+3. Select **playback.start** and **playback.unpause**, then save.
+
+#### Plex
+
+1. Open **Settings -> Webhooks** under your account.
+2. Click **Add Webhook** and enter `http://throttlarr:5000/plex`.
+3. Save.
+
+---
+
+## HTTP Endpoints
+
+| Method & Path | Auth | Behavior & Response |
+|---|---|---|
+| `GET /health` | None | Returns `200` `{"status": "ok"}` for container healthchecks |
+| `GET /api/downloads` | Header `X-Throttlarr-Token` | Returns `503` if `THROTTLARR_API_TOKEN` is unset, `401` if invalid, or `200` JSON (`updated_at`, `downloads[]` with `source`, `id`, `name`, `state`, `added_at`, `queue_position`, `size_bytes`, `completed_bytes`, `remaining_bytes`, `speed_bytes`, `eta_seconds`, `paused`, `is_tv`, `is_prefetch`) |
+| `POST /plex` | None (internal network) | Parses Plex form `payload` JSON; engages Stage 1 on `media.play` / `media.resume` |
+| `POST /jellyfin` | None (internal network) | Parses JSON `NotificationType`; engages Stage 1 on `PlaybackStart` / `PlaybackUnpause` |
+| `POST /emby` | None (internal network) | Parses JSON `Event`; engages Stage 1 on `playback.start` / `playback.unpause` |
+
+---
+
+## Monitoring & Troubleshooting Logs
+
+Normal logs are UTC-stamped and title-free:
+
+* `[ACTION]` — Throttle stage transitions and triggers.
+* `[REBALANCE]` — Stage, budget, pool, observed client speeds, counts (`items`, `ranked`, `started`, `held`, `capped`, `manual_paused`, `nearly_done`, `prefetch`), and top item ID.
+* `[LIMITS]` — Client-level `priority_source`, `pool`, and `targets=sab:...,qbit:...`.
+* `[QBT]` — Explicit `stop`, `start`, and `release` events (`id=... tier=... reason=...`) and per-torrent limit updates.
+* `[SAB-PROBE]` — SABnzbd throughput probe phase transitions and measurements.
+* `[CASCADE]` (every rebalance) and `[CASCADE-5M]` (every 5 minutes) — Bandwidth cascade telemetry:
+  * `fill` / `avg_fill`: Share of the budget actually used. Low fill with held torrents means ramp-up is conservative; low fill with all torrents started means peers cannot saturate the link.
+  * `est_err`: Summed `|actual speed - last reservation|` divided by summed reservations. High values indicate highly variable swarm speeds.
+  * `cap_bound` / `cap_bound_share`: Torrents running at >= 90% of their per-torrent limit that may have wanted more bandwidth.
+  * `median_speed_cv`: Median per-torrent speed coefficient of variation (std dev / mean) over the 10-minute window.
+  * `top_speed` / `top_recent`: Whether the #1 ranked download is achieving its recent smoothed speed.
+
+To inspect per-item ranking and cascade reservations, temporarily set `QUEUE_DIAGNOSTICS=1`, restart Throttlarr, and inspect logs:
 
 ```bash
 docker compose logs --since 15m throttlarr
 ```
 
-To judge how well the bandwidth cascade estimates torrent speeds, read the
-title-free `[CASCADE]` line (each rebalance) and `[CASCADE-5M]` summary:
-
-* `fill`: share of the budget actually used. Low fill while torrents are held
-  means the ramp is too slow; low fill with everything started means the
-  torrents can't go faster.
-* `est_err`: how far each torrent's speed this cycle was from what it reserved
-  last cycle (summed absolute difference over summed reservations). High values
-  mean speeds are too jumpy for the reservations to be meaningful.
-* `cap_bound` / `cap_bound_share`: torrents running at 90% or more of their
-  per-torrent limit, which may have wanted more. A high share means lower-ranked
-  torrents are being squeezed while the budget is not full.
-* `median_speed_cv`: typical per-torrent speed variation (standard deviation
-  over mean, 10-minute window).
-* `top_speed` / `top_recent`: whether the top-ranked download is getting what
-  it recently could.
-
-With `QUEUE_DIAGNOSTICS=1`, ranked rows also show each torrent's `reserve_bytes`,
-`cap_hit` and `speed_cv`.
-
-Diagnostic rows include download titles and are limited to 12 per rebalance.
-Review logs before sharing them; known credentials and common authentication
-query parameters are redacted, but logs can still contain private metadata.
-
-### Webhooks (optional)
-
-Because Throttlarr relies on Tracearr's background polling to detect when streams *stop* or change bitrates, you only need to send webhooks when a stream *starts* or *resumes* to guarantee instant soft throttling.
-
-Point your media servers' webhooks to the following endpoints:
-
-* **Plex:** `http://throttlarr:5000/plex`
-* **Jellyfin:** `http://throttlarr:5000/jellyfin`
-* **Emby:** `http://throttlarr:5000/emby`
+Each rebalance will log up to 12 `[QUEUE]` rows including `reserve_bytes`, `cap_hit`, `speed_cv`, and download titles. Remember to unset `QUEUE_DIAGNOSTICS` afterward and review logs before sharing them publicly: known secrets and common authentication query parameters are redacted, but diagnostic rows contain download titles.
 
 ---
 
-### 🦑 Jellyfin
+## Upgrading from v1.x
 
-1. Go to **Dashboard** -> **Plugins**.
-2. Download and install the **Webhook** plugin, then restart Jellyfin.
-3. Go back to Plugins, click Webhook, and press **Settings**.
-4. Click **Add Generic Destination**.
-5. **Webhook Url:** `http://throttlarr:5000/jellyfin`
-6. **Notification Type:** Check only **Playback Start** and **Playback Unpause**.
-7. Copy and paste this into the **Template** box:
+If you are upgrading from `v1.6.0` or earlier:
 
-```json
-{
-  "NotificationType": "{{NotificationType}}"
-}
+1. **Remove `MAX_FILLS`:** Slot-count pausing was removed in favor of the bandwidth-budget cascade and batch ramp-up (`RAMP_STEP`, `RAMP_INTERVAL_SECONDS`).
+2. **Check qBittorrent queueing:** Disable torrent queueing in qBittorrent or raise **Maximum active downloads** so qBittorrent does not leave Throttlarr-started torrents in `queuedDL`.
+3. **Expect `throttlarr-held` tags:** Newly held torrents are tagged `throttlarr-held`; stopped torrents without that tag are treated as manual pauses.
+4. **Update your healthcheck (optional):** You can now point Docker healthchecks at `GET /health` instead of probing `/`.
 
+---
+
+## Documentation & Development
+
+* [Download Queue Priority Policy](docs/queue-priority.md) — Canonical specification for ranking, cascade limits, ramp-up, and client sync
+* [Glossary](GLOSSARY.md) — Definitions of domain terms
+* [Architecture Decision Records](docs/adr/) — Background on [Prefetcharr season priority](docs/adr/0001-prefetch-season-priority.md) and [bandwidth budget over slots](docs/adr/0002-bandwidth-budget-not-slots.md)
+* [License](LICENSE) — MIT
+
+Run the unit test suite locally:
+
+```bash
+python -m unittest discover -v
 ```
-
-8. Save!
-
----
-
-### 🎬 Emby
-
-> [!NOTE]
-> Native Webhooks in Emby typically require Emby Premiere.
-
-1. Go to **Settings** -> **Server** -> **Webhooks**.
-2. Click **Add Webhook**.
-3. **URL:** `http://throttlarr:5000/emby`
-4. **Data Format:** `application/json`
-5. **Events:** Check **Playback Start** and **Playback Unpause**.
-6. Save!
-
----
-
-### 🍿 Plex
-
-1. Go to **Settings**.
-2. Under your user account (top left), select **Webhooks**.
-3. Click **Add Webhook**.
-4. **URL:** `http://throttlarr:5000/plex`
-5. Save!
-
----
-
-### ⬇️ SABnzbd
-
-> [!IMPORTANT]
-> Because this app communicates via Docker's internal DNS, you must allow the hostname in SABnzbd.
-> 1. Go to SABnzbd **Settings** -> **General**.
-> 2. Switch to **Advanced View** (top right corner).
-> 3. Add `sabnzbd` to the **Host Whitelist** field and save. It should look like `sabnzbd.example.com, sabnzbd`.
-> 
-> 
