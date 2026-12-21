@@ -89,6 +89,18 @@ TORRENT_LIMIT_CHANGE_RATIO = 0.20
 TIE_MARGIN_RATIO = 0.10
 # Tag marking torrents Throttlarr stopped. A stopped torrent without it is a manual pause.
 HELD_TAG = 'throttlarr-held'
+# Informational status tags (at most one per torrent; stripped on completion or clear).
+STATUS_TAG_SAB_PRIORITY = 'throttlarr-sab-priority'
+STATUS_TAG_CAPPED = 'throttlarr-capped'
+STATUS_TAG_STREAM_SOFT = 'throttlarr-stream-soft'
+STATUS_TAG_STREAM_HARD = 'throttlarr-stream-hard'
+STATUS_TAGS = (
+    STATUS_TAG_SAB_PRIORITY,
+    STATUS_TAG_CAPPED,
+    STATUS_TAG_STREAM_SOFT,
+    STATUS_TAG_STREAM_HARD,
+)
+STATUS_TAG_SET = frozenset(STATUS_TAGS)
 TOGGLE_GRACE_SECONDS = 45
 # The ranked order is written to qBittorrent's queue at most this often.
 QBT_QUEUE_SYNC_MIN_SECONDS = 5 * 60
@@ -153,6 +165,7 @@ cascade_rollup = {'started_at': None, 'cycles': 0, 'fill': 0.0, 'err_num': 0.0, 
 CASCADE_ROLLUP_SECONDS = 5 * 60
 qbt_queue_sync_state = {'order': None, 'at': 0}
 qbt_preferences_state = {'checked_at': 0}
+qbt_stale_status_tags = {}
 SAB_PROBE_SAMPLE_COUNT = 4
 SAB_PROBE_SAMPLE_INTERVAL_SECONDS = 15
 SAB_PROBE_COOLDOWN_SECONDS = 15 * 60
@@ -586,17 +599,21 @@ def qbt_get_downloads(now=None):
         if now - toggled_at > TOGGLE_GRACE_SECONDS:
             del qbt_recent_toggles[hash_id]
 
+    qbt_stale_status_tags.clear()
     downloads = []
     for torrent in torrents:
+        hash_id = torrent.get('hash', '')
+        tags = {tag.strip() for tag in str(torrent.get('tags', '') or '').split(',') if tag.strip()}
         state = torrent.get('state', '').lower()
         if state not in {'downloading', 'stalleddl', 'queueddl', 'pauseddl', 'stoppeddl', 'forceddl', 'metadl', 'forcedmetadl'}:
+            stale = tags & STATUS_TAG_SET
+            if hash_id and stale:
+                qbt_stale_status_tags[hash_id] = stale
             continue
 
-        hash_id = torrent.get('hash', '')
         name = torrent.get('name', '')
         added_on = int(torrent.get('added_on', 0) or 0)
         stopped = state in {'pauseddl', 'stoppeddl'}
-        tags = {tag.strip() for tag in str(torrent.get('tags', '') or '').split(',') if tag.strip()}
         held_tag = HELD_TAG in tags
         recent = qbt_recent_toggles.get(hash_id)
         pending_start = recent is not None and recent[0] is True
@@ -640,6 +657,7 @@ def qbt_get_downloads(now=None):
             'is_tv': kind in (0, 1),
             'qbt_pos': qbt_pos,
             'dl_limit': int(torrent.get('dl_limit', 0) or 0),
+            'tags': tags,
             'priority': (season, episode, kind, added_on),
         })
     return downloads
@@ -1260,6 +1278,85 @@ def qbt_apply_torrent_limits(items, limits):
     return sum(len(ids) for ids in groups.values())
 
 
+def plan_status_tags(qbt_items, limits, stage, sab_priority):
+    """Return {hash_id: status_tag_or_None} for the dominant throttle reason per torrent.
+
+    Precedence: held (uses HELD_TAG, so no extra status tag) > sab-priority >
+    capped > stream-hard > stream-soft. Manually paused torrents receive None.
+    """
+    desired = {}
+    for item in qbt_items:
+        if item.get('source') != 'qbit':
+            continue
+        item_id = item['id']
+        if item.get('is_manual_pause') or item.get('is_paused'):
+            desired[item_id] = None
+        elif sab_priority:
+            desired[item_id] = STATUS_TAG_SAB_PRIORITY
+        elif limits.get(item_id, 0) > 0:
+            desired[item_id] = STATUS_TAG_CAPPED
+        elif stage == 2:
+            desired[item_id] = STATUS_TAG_STREAM_HARD
+        elif stage == 1:
+            desired[item_id] = STATUS_TAG_STREAM_SOFT
+        else:
+            desired[item_id] = None
+    return desired
+
+
+def qbt_sync_status_tags(qbt_items, desired_tags, stale_tags=None):
+    """Add or remove informational status tags when a torrent's dominant reason changes."""
+    to_add = {}
+    to_remove = {}
+    for item in qbt_items:
+        if item.get('source') != 'qbit':
+            continue
+        item_id = item['id']
+        current = set(item.get('tags') or ()) & STATUS_TAG_SET
+        wanted = desired_tags.get(item_id)
+        for tag in current:
+            if tag != wanted:
+                to_remove.setdefault(tag, []).append(item_id)
+        if wanted and wanted not in current:
+            to_add.setdefault(wanted, []).append(item_id)
+
+    stale_ids = []
+    for item_id, tags in (stale_tags or {}).items():
+        for tag in set(tags) & STATUS_TAG_SET:
+            to_remove.setdefault(tag, []).append(item_id)
+            stale_ids.append(item_id)
+
+    if not to_add and not to_remove:
+        return 0
+
+    try:
+        session = qbt_login_session()
+        for tag, ids in to_remove.items():
+            session.post(
+                f"{QBT_HOST}/api/v2/torrents/removeTags",
+                data={'hashes': '|'.join(ids), 'tags': tag},
+                timeout=10,
+            )
+        for tag, ids in to_add.items():
+            session.post(
+                f"{QBT_HOST}/api/v2/torrents/addTags",
+                data={'hashes': '|'.join(ids), 'tags': tag},
+                timeout=10,
+            )
+    except Exception as exc:
+        log_error('[QBT] Failed to sync status tags', exc)
+        return 0
+
+    if stale_tags and stale_ids:
+        for item_id in stale_ids:
+            stale_tags.pop(item_id, None)
+
+    parts = [f"+{tag}({len(ids)})" for tag, ids in sorted(to_add.items())]
+    parts += [f"-{tag}({len(ids)})" for tag, ids in sorted(to_remove.items())]
+    log_message('INFO', f"[QBT] Status tags: {' '.join(parts)}")
+    return sum(len(ids) for ids in to_add.values()) + sum(len(ids) for ids in to_remove.values())
+
+
 def log_queue_diagnostics(managed_items, all_items, actions, limits, details=None):
     details = details or {}
     for index, item in enumerate(managed_items[:QUEUE_DIAGNOSTIC_MAX_ITEMS], start=1):
@@ -1356,6 +1453,7 @@ def rebalance_downloads():
         if not all_items:
             update_sab_speed_probe(0, 0, False, False, None)
             apply_rate_limits(total_limit, 0, 0, [], qbt_limit_override=None)
+            qbt_sync_status_tags([], {}, stale_tags=qbt_stale_status_tags)
             log_message(
                 'INFO',
                 f'[REBALANCE] stage={throttle_level} limit={limit_str} observed=0/s '
@@ -1438,6 +1536,12 @@ def rebalance_downloads():
         )
         qbt_apply_actions(managed_items, actions, now)
         limit_sends = qbt_apply_torrent_limits(managed_items, limits)
+        sab_priority = (
+            (top_item is not None and top_item['source'] == 'sab' and sab_active)
+            or qbt_limit_override is not None
+        )
+        desired_status_tags = plan_status_tags(qbt_items, limits, throttle_level, sab_priority)
+        qbt_sync_status_tags(qbt_items, desired_status_tags, stale_tags=qbt_stale_status_tags)
         log_cascade(cascade_summary, limit_sends, now)
 
 

@@ -126,6 +126,23 @@ wait 15 minutes before retrying. Apply the same cooldown after service startup
 so a restart cannot immediately retrigger a probe. Abort and restore normal
 allocation if the eligibility conditions change.
 
+## Status Tags
+
+Throttlarr tags each downloading qBittorrent torrent with at most one
+`throttlarr-*` tag showing the dominant reason it is slowed or held, in order:
+
+1. `throttlarr-held` — stopped by batch ramp-up (managed by ramp actions).
+2. `throttlarr-sab-priority` — qBittorrent is yielding to a higher-priority
+   active SABnzbd download or an active SABnzbd throughput probe.
+3. `throttlarr-capped` — per-torrent download limit set behind higher-ranked
+   downloads.
+4. `throttlarr-stream-hard` — Stage 2 playback throttle active.
+5. `throttlarr-stream-soft` — Stage 1 playback throttle active.
+
+Uncapped downloads at Stage 0 and manually paused torrents carry no status tag.
+Informational status tags are updated only when a torrent's reason changes and
+are stripped once the condition clears or the torrent finishes downloading.
+
 ## Implementation and Tests
 
 Tests for queue changes should cover the relevant rule boundaries: buckets,

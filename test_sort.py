@@ -79,10 +79,12 @@ class RebalanceHarness:
         self.actions = []
         self.limits = []
         self.orders = []
+        self.status_tags = []
         self.output = StringIO()
         self.qbt_down = False
         self.state = {
             "qbt_recent_toggles": {},
+            "qbt_stale_status_tags": {},
             "qbt_known_ids": None,
             "speed_history": {},
             "nearly_done_keys": set(),
@@ -110,7 +112,17 @@ class RebalanceHarness:
                 item["dl_limit"] = limit
         return 0
 
-    def cycle(self, seconds=20, diagnostics=False):
+    def _sync_status_tags(self, qbt_items, desired_tags, stale_tags=None):
+        self.status_tags.append(dict(desired_tags))
+        for item_id, tag in desired_tags.items():
+            item = next(i for i in self.items if i["id"] == item_id)
+            tags = set(item.get("tags") or ()) - app.STATUS_TAG_SET
+            if tag:
+                tags.add(tag)
+            item["tags"] = tags
+        return 0
+
+    def cycle(self, seconds=20, diagnostics=False, throttle_level=1):
         patches = [patch.object(app, name, value) for name, value in self.state.items()]
         patches += [
             patch.object(app.time, "time", return_value=self.now),
@@ -122,9 +134,10 @@ class RebalanceHarness:
             patch.object(app, "sab_sync_queue_order"),
             patch.object(app, "apply_rate_limits"),
             patch.object(app, "get_effective_total_speed", return_value=self.stage_limit),
-            patch.object(app, "throttle_level", 1),
+            patch.object(app, "throttle_level", throttle_level),
             patch.object(app, "qbt_apply_actions", side_effect=self._apply_actions),
             patch.object(app, "qbt_apply_torrent_limits", side_effect=self._apply_limits),
+            patch.object(app, "qbt_sync_status_tags", side_effect=self._sync_status_tags),
             patch.object(app, "QUEUE_DIAGNOSTICS", diagnostics),
         ]
         for active in patches:
@@ -816,6 +829,180 @@ class HealthEndpointTests(unittest.TestCase):
                     response = client.get("/health")
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.get_json(), {"status": "ok"})
+
+
+class StatusTagTests(unittest.TestCase):
+    def test_dominant_reason_precedence(self):
+        held = make_item("Held S01E01", id="h1", is_paused=True)
+        manual = make_item("Manual S01E01", id="m1", is_manual_pause=True)
+        top = make_item("Top S01E01", id="t1")
+        lower = make_item("Lower S01E02", id="t2")
+        items = [held, manual, top, lower]
+        limits = {"t1": 0, "t2": 5 * 1024 * 1024}
+
+        # SAB priority beats capped and stream stages; held/manual get None.
+        self.assertEqual(
+            app.plan_status_tags(items, limits, stage=2, sab_priority=True),
+            {
+                "h1": None,
+                "m1": None,
+                "t1": app.STATUS_TAG_SAB_PRIORITY,
+                "t2": app.STATUS_TAG_SAB_PRIORITY,
+            },
+        )
+        # Without SAB priority, per-torrent cap beats stream stage.
+        self.assertEqual(
+            app.plan_status_tags(items, limits, stage=2, sab_priority=False),
+            {
+                "h1": None,
+                "m1": None,
+                "t1": app.STATUS_TAG_STREAM_HARD,
+                "t2": app.STATUS_TAG_CAPPED,
+            },
+        )
+        # Stage 1 tags the uncapped torrent as stream-soft.
+        self.assertEqual(
+            app.plan_status_tags(items, limits, stage=1, sab_priority=False),
+            {
+                "h1": None,
+                "m1": None,
+                "t1": app.STATUS_TAG_STREAM_SOFT,
+                "t2": app.STATUS_TAG_CAPPED,
+            },
+        )
+        # Stage 0 leaves the uncapped torrent untagged.
+        self.assertEqual(
+            app.plan_status_tags(items, limits, stage=0, sab_priority=False),
+            {
+                "h1": None,
+                "m1": None,
+                "t1": None,
+                "t2": app.STATUS_TAG_CAPPED,
+            },
+        )
+
+    def test_sync_status_tags_diffs_and_cleans_stale_without_touching_other_tags(self):
+        session = Mock()
+        items = [
+            make_item("A", id="a1", tags={"radarr", app.STATUS_TAG_STREAM_SOFT}),
+            make_item("B", id="b1", tags={"TorrentLeech", app.STATUS_TAG_CAPPED}),
+            make_item("C", id="c1", tags={app.HELD_TAG, app.STATUS_TAG_STREAM_SOFT}),
+        ]
+        desired = {
+            "a1": app.STATUS_TAG_SAB_PRIORITY,
+            "b1": app.STATUS_TAG_CAPPED,  # unchanged
+            "c1": None,  # held: strip informational tag only, keep HELD_TAG
+        }
+        stale = {"done1": {app.STATUS_TAG_STREAM_SOFT}}
+
+        with patch.object(app, "qbt_login_session", return_value=session), redirect_stdout(StringIO()):
+            changed = app.qbt_sync_status_tags(items, desired, stale_tags=stale)
+
+        self.assertEqual(changed, 4)
+        self.assertEqual(stale, {})
+        calls = [(c.args[0].rsplit("/", 1)[-1], c.kwargs["data"]) for c in session.post.call_args_list]
+        self.assertEqual(
+            calls,
+            [
+                ("removeTags", {"hashes": "a1|c1|done1", "tags": app.STATUS_TAG_STREAM_SOFT}),
+                ("addTags", {"hashes": "a1", "tags": app.STATUS_TAG_SAB_PRIORITY}),
+            ],
+        )
+
+    def test_sync_status_tags_skips_api_when_unchanged(self):
+        session = Mock()
+        items = [make_item("A", id="a1", tags={app.STATUS_TAG_STREAM_SOFT})]
+        with patch.object(app, "qbt_login_session", return_value=session):
+            changed = app.qbt_sync_status_tags(items, {"a1": app.STATUS_TAG_STREAM_SOFT}, stale_tags={})
+
+        self.assertEqual(changed, 0)
+        session.post.assert_not_called()
+
+    def test_qbt_get_downloads_captures_stale_status_tags_on_completed_torrents(self):
+        response = Mock()
+        response.json.return_value = [
+            {
+                "hash": "done1",
+                "name": "Finished.Show.S01E01",
+                "state": "uploading",
+                "tags": f"radarr, {app.STATUS_TAG_STREAM_SOFT}",
+            },
+            {
+                "hash": "dl1",
+                "name": "Active.Show.S01E01",
+                "state": "downloading",
+                "size": 1000,
+                "completed": 100,
+                "dlspeed": 50,
+                "tags": f"sonarr, {app.STATUS_TAG_CAPPED}",
+            },
+        ]
+        session = Mock()
+        session.get.return_value = response
+        stale = {}
+        with (
+            patch.object(app, "qbt_login_session", return_value=session),
+            patch.object(app, "qbt_stale_status_tags", stale),
+        ):
+            downloads = app.qbt_get_downloads(now=100)
+
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(downloads[0]["tags"], {"sonarr", app.STATUS_TAG_CAPPED})
+        self.assertEqual(stale, {"done1": {app.STATUS_TAG_STREAM_SOFT}})
+
+    def test_rebalance_strips_stale_status_tags_when_queue_empties(self):
+        session = Mock()
+        stale = {"done1": {app.STATUS_TAG_SAB_PRIORITY}}
+        with (
+            patch.object(app, "update_prefetch_shows"),
+            patch.object(app, "qbt_get_downloads", return_value=[]),
+            patch.object(app, "sab_get_downloads", return_value=[]),
+            patch.object(app, "qbt_check_queueing"),
+            patch.object(app, "apply_rate_limits"),
+            patch.object(app, "qbt_stale_status_tags", stale),
+            patch.object(app, "qbt_login_session", return_value=session),
+            redirect_stdout(StringIO()),
+        ):
+            app.rebalance_downloads()
+
+        self.assertEqual(stale, {})
+        session.post.assert_called_once()
+        self.assertTrue(session.post.call_args.args[0].endswith("/api/v2/torrents/removeTags"))
+        self.assertEqual(
+            session.post.call_args.kwargs["data"],
+            {"hashes": "done1", "tags": app.STATUS_TAG_SAB_PRIORITY},
+        )
+
+    def test_rebalance_assigns_dominant_tags_across_cascade_and_sab_priority(self):
+        top = episode("Show", 1, 1, id="q1", current_speed=20 * 1024 * 1024)
+        lower = episode("Show", 1, 2, id="q2", current_speed=10 * 1024 * 1024)
+        harness = RebalanceHarness([top, lower], stage_limit=35 * 1024 * 1024)
+        harness.cycle(throttle_level=1)
+
+        self.assertEqual(
+            harness.status_tags[-1],
+            {"q1": app.STATUS_TAG_STREAM_SOFT, "q2": app.STATUS_TAG_CAPPED},
+        )
+
+        # Adding a higher-priority active SAB download switches both to sab-priority.
+        sab = episode(
+            "Nearly Done",
+            1,
+            1,
+            source="sab",
+            id="s1",
+            current_speed=20 * 1024 * 1024,
+            total=200 * 1024 * 1024,
+            completed=100 * 1024 * 1024,
+            state="downloading",
+        )
+        harness.items.append(sab)
+        harness.cycle(throttle_level=1)
+
+        self.assertEqual(
+            harness.status_tags[-1],
+            {"q1": app.STATUS_TAG_SAB_PRIORITY, "q2": app.STATUS_TAG_SAB_PRIORITY},
+        )
 
 
 if __name__ == "__main__":

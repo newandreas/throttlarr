@@ -66,6 +66,7 @@ Completed downloads and manually paused items are excluded; everything else stay
 * **Unknown `FULL_SPEED` (`0`):** When idle with `FULL_SPEED=0`, Throttlarr tracks the highest combined download speed observed (`historical_peak_speed`) as the reference pool.
 * **Batch ramp-up:** Torrents are stopped only when a new batch arrives. Throttlarr keeps `RAMP_STEP` (default `3`) new torrents running immediately if the budget is under 85% used and `RAMP_INTERVAL_SECONDS` (default `120`) have passed since the last ramp step, or if they qualify as nearly-done or Prefetcharr targets. Remaining new torrents are stopped and tagged `throttlarr-held`, then released a step at a time as budget headroom opens.
 * **Manual controls respected:** Started torrents are never stopped for bandwidth or ranking. A stopped torrent without `throttlarr-held` is treated as a manual pause and never resumed; if you manually start a held torrent in qBittorrent, Throttlarr removes `throttlarr-held` and keeps it running.
+* **Temporary status tags:** Each downloading torrent carries at most one `throttlarr-*` tag showing its dominant reason (`throttlarr-held` > `throttlarr-sab-priority` > `throttlarr-capped` > `throttlarr-stream-hard` > `throttlarr-stream-soft`). Informational tags are updated only on state changes and stripped when the condition clears or the torrent completes.
 
 ### Dual-client sharing & SABnzbd throughput probe
 
