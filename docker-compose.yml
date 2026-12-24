@@ -41,7 +41,9 @@ services:
       - RAMP_INTERVAL_SECONDS=120
 
       # Prefetcharr log integration (optional — uncomment with the volume mount below)
+      # Match PREFETCHARR_PREFETCH_NUM to Prefetcharr's prefetch_num to prioritize all prefetched episodes
       # - PREFETCHARR_LOGS_DIR=/prefetcharr_logs
+      # - PREFETCHARR_PREFETCH_NUM=2
 
       # Optional read-only /api/downloads endpoint and diagnostic logging
       - THROTTLARR_API_TOKEN=${THROTTLARR_API_TOKEN:-}

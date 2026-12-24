@@ -116,6 +116,7 @@ HARD_THROTTLE_SPEED = os.getenv('HARD_THROTTLE_SPEED', '5M')
 # Prefetcharr can be used as a soft signal that a show is likely to be watched soon,
 # giving us a way to prioritize or deprioritize matching torrents.
 PREFETCHARR_LOGS_DIR = os.getenv('PREFETCHARR_LOGS_DIR', '')
+PREFETCHARR_PREFETCH_NUM = max(1, env_int('PREFETCHARR_PREFETCH_NUM', 2))
 QUEUE_DIAGNOSTICS = os.getenv('QUEUE_DIAGNOSTICS', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
 QUEUE_DIAGNOSTIC_MAX_ITEMS = 12
 
@@ -145,7 +146,7 @@ last_applied_sab_limit = None
 last_applied_qbt_limit = None
 last_applied_qbt_mode = None
 
-active_prefetch_shows = {}  # normalized title -> lowest recently searched (prefetched) season
+active_prefetch_shows = {}  # normalized title -> {season: set(episodes and/or 999 for pack)}
 last_prefetch_check = 0
 # id -> (wanted_running, time) for stops/starts Throttlarr sent recently.
 qbt_recent_toggles = {}
@@ -182,7 +183,10 @@ sab_probe_state = {
 # so the balancing loop can stay deterministic and easier to reason about.
 PREFETCH_TIMESTAMP = r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)'
 PREFETCH_TITLE_RE = re.compile(PREFETCH_TIMESTAMP + r'.*?\btitle="([^"]+)"', re.IGNORECASE)
+PREFETCH_WATCHED_EPISODE_RE = re.compile(r'\bepisode:\s*(\d+)', re.IGNORECASE)
+PREFETCH_WATCHED_SEASON_RE = re.compile(r'\bseason:\s*(\d+)', re.IGNORECASE)
 PREFETCH_SEASON_SEARCH_RE = re.compile(PREFETCH_TIMESTAMP + r'.*?\bSearching season num=(\d+)', re.IGNORECASE)
+PREFETCH_EPISODE_SEARCH_RE = re.compile(PREFETCH_TIMESTAMP + r'.*?\bSearching episodes\b', re.IGNORECASE)
 PREFETCH_WINDOW = timedelta(hours=6)
 
 
@@ -192,39 +196,65 @@ def normalize_title(value):
     return ' '.join(re.sub(r'[^0-9a-z]+', ' ', text).split())
 
 
-def parse_prefetch_log_lines(lines, cutoff):
-    """Return {normalized title: lowest season} for recent Prefetcharr season searches.
+def _merge_prefetch_targets(target, title, season, episodes):
+    seasons = target.setdefault(title, {})
+    seasons.setdefault(season, set()).update(episodes)
+
+
+def parse_prefetch_log_lines(lines, cutoff, prefetch_num=None):
+    """Return {normalized title: {season: set(episodes)}} for recent Prefetcharr searches.
 
     Prefetcharr logs the watched episode on a `title=` line and, when it prefetches,
-    a following `Searching season num=N` line. The searched season is the prefetched
-    season; a watched episode without a season search gives no priority.
+    a following `Searching season num=N` or `Searching episodes` line. A watched
+    episode without a search gives no priority.
     """
+    count = max(1, PREFETCHARR_PREFETCH_NUM if prefetch_num is None else prefetch_num)
     shows = {}
     last_title = None
+    last_season = None
+    last_episode = None
     for line in lines:
         title_match = PREFETCH_TITLE_RE.search(line)
         if title_match:
             last_title = normalize_title(title_match.group(2))
+            rest = line[title_match.end():]
+            watched_season = PREFETCH_WATCHED_SEASON_RE.search(rest)
+            watched_episode = PREFETCH_WATCHED_EPISODE_RE.search(rest)
+            last_season = int(watched_season.group(1)) if watched_season else None
+            last_episode = int(watched_episode.group(1)) if watched_episode else None
             continue
 
-        search_match = PREFETCH_SEASON_SEARCH_RE.search(line)
-        if not search_match or not last_title:
-            continue
-        try:
-            logged_at = datetime.fromisoformat(search_match.group(1).replace('Z', '+00:00'))
-        except ValueError:
-            continue
-        if logged_at < cutoff:
+        season_search = PREFETCH_SEASON_SEARCH_RE.search(line)
+        if season_search and last_title:
+            try:
+                logged_at = datetime.fromisoformat(season_search.group(1).replace('Z', '+00:00'))
+            except ValueError:
+                continue
+            if logged_at < cutoff:
+                continue
+            searched_season = int(season_search.group(2))
+            if last_season == searched_season and last_episode is not None:
+                episodes = set(range(last_episode + 1, min(999, last_episode + count + 1))) | {999}
+            else:
+                episodes = set(range(1, min(999, count + 1))) | {999}
+            _merge_prefetch_targets(shows, last_title, searched_season, episodes)
             continue
 
-        season = int(search_match.group(2))
-        previous = shows.get(last_title)
-        shows[last_title] = season if previous is None else min(previous, season)
+        episode_search = PREFETCH_EPISODE_SEARCH_RE.search(line)
+        if episode_search and last_title and last_season is not None and last_episode is not None:
+            try:
+                logged_at = datetime.fromisoformat(episode_search.group(1).replace('Z', '+00:00'))
+            except ValueError:
+                continue
+            if logged_at < cutoff:
+                continue
+            episodes = set(range(last_episode + 1, min(999, last_episode + count + 1)))
+            _merge_prefetch_targets(shows, last_title, last_season, episodes)
     return shows
 
 
 def update_prefetch_shows():
-    """Scans recent Prefetcharr logs and caches prefetched seasons for the current window."""
+    """Scans recent Prefetcharr logs and caches prefetched targets for the current window."""
     global active_prefetch_shows, last_prefetch_check
 
     # We only re-read the log directory once a minute to avoid a hot loop on large log files.
@@ -251,9 +281,9 @@ def update_prefetch_shows():
                     file_shows = parse_prefetch_log_lines(f, cutoff_time)
             except OSError:
                 continue
-            for title, season in file_shows.items():
-                previous = recent_shows.get(title)
-                recent_shows[title] = season if previous is None else min(previous, season)
+            for title, seasons in file_shows.items():
+                for season, episodes in seasons.items():
+                    _merge_prefetch_targets(recent_shows, title, season, episodes)
 
     active_prefetch_shows = recent_shows
     last_prefetch_check = time.time()
@@ -795,23 +825,24 @@ def bytes_left(item):
 
 
 def prefetch_priority_sort_key(item):
-    episode = item.get('priority', (float('inf'), float('inf'), 2, 0))[1]
-    episode_tier = {1: 0, 2: 1, 999: 2}.get(episode, 3)
-    return (episode_tier, *stable_key(item))
+    season, episode = item.get('priority', (float('inf'), float('inf'), 2, 0))[:2]
+    is_pack = 1 if episode >= 999 else 0
+    return (is_pack, season, episode, *stable_key(item))
 
 
 def is_prefetch_target(item, prefetch_shows):
-    """True for episode 1, episode 2 or a season pack in a prefetched season."""
+    """True for a prefetched episode or season pack matching recent Prefetcharr logs."""
     if not item.get('is_tv'):
         return False
 
     item_season, item_episode = item['priority'][:2]
-    if item_episode not in {1, 2, 999}:
-        return False
-
     clean_name = normalize_title(item['name'])
-    for title, season in prefetch_shows.items():
-        if item_season == season and re.search(r'\b' + re.escape(title) + r'\b', clean_name):
+    for title, seasons in prefetch_shows.items():
+        if not title or not isinstance(seasons, dict):
+            continue
+        if not re.search(r'\b' + re.escape(title) + r'\b', clean_name):
+            continue
+        if item_episode in seasons.get(item_season, ()):
             return True
     return False
 

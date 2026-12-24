@@ -36,13 +36,23 @@ Apply these rules from top to bottom.
    the last 10 minutes, so a download squeezed by lower rank still qualifies if it
    was fast recently. A download with no recent speed never qualifies. Once in,
    it stays until its estimate exceeds twice the threshold. Soonest finish first.
-2. **Prefetcharr targets:** episode 1, episode 2 and season packs in the
-   prefetched season, ordered episode 1, episode 2, season pack.
-   - The prefetched season is the season in a recent (6 hours) Prefetcharr
-     `Searching season num=N` line, attributed to the `title=` line logged just
-     before it. The season being watched does not qualify by itself, and
-     episode-ID searches are ignored.
-   - Episodes 3 and later and other seasons use the normal order.
+2. **Prefetcharr targets:** episodes and season packs matched by recent (6 hours)
+   Prefetcharr searches, ordered by season and episode number ascending, then
+   season pack.
+   - `PREFETCHARR_PREFETCH_NUM` (default `2`) sets how many upcoming episodes
+     ahead of the watched episode qualify, matching Prefetcharr's `prefetch_num`
+     setting.
+   - A `Searching season num=N` line attributed to the preceding `title=` line
+     qualifies the season pack for season `N` plus:
+     - when `N` matches the watched season and the watched episode `E` is logged,
+       episodes `E + 1` through `E + PREFETCHARR_PREFETCH_NUM`;
+     - otherwise (for example, searching the next season), episodes `1` through
+       `PREFETCHARR_PREFETCH_NUM`.
+   - A `Searching episodes` line attributed to the preceding `title=` line with
+     watched season `S` and episode `E` qualifies episodes `E + 1` through
+     `E + PREFETCHARR_PREFETCH_NUM` of season `S` (not the season pack).
+   - A watched episode without a following search line gives no priority.
+   - Other episodes and seasons use the normal order.
    - Titles match after lowercasing, dropping apostrophes and reducing other
      punctuation to spaces.
 3. **Normal order**, by bucket:

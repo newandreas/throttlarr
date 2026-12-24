@@ -18,7 +18,7 @@ A bandwidth-budget and priority queue manager for **qBittorrent** and **SABnzbd*
 flowchart LR
     MS["Plex / Jellyfin / Emby (optional webhooks)"] -->|"/plex, /jellyfin, /emby"| T["Throttlarr"]
     TR["Tracearr (stream polling)"] -->|"GET /api/v1/public/streams"| T
-    PF["Prefetcharr Logs (optional RO mount)"] -->|"Searching season num=N"| T
+    PF["Prefetcharr Logs (optional RO mount)"] -->|"Searching season / episodes"| T
     T -->|"Per-torrent limits, ramp-up, queue order"| QB["qBittorrent"]
     T -->|"Speed limit, queue order, throughput probe"| SAB["SABnzbd"]
     API["External Monitors / Scripts"] -->|"GET /api/downloads, /health"| T
@@ -30,9 +30,9 @@ flowchart LR
 
 * **Multi-Stage Throttling:** Switches between idle, soft-throttle, and hard-throttle speed budgets using instant media-server webhooks and periodic [Tracearr](https://github.com/connorgallopo/Tracearr) stream polling.
 * **Bandwidth-Budget Cascade:** Treats the active speed limit as a budget filled in ranked order. Each torrent receives a per-torrent limit from what higher-ranked downloads leave behind, so dead or slow torrents automatically pass spare bandwidth down the queue without stopping started torrents.
-* **Episode-First & Nearly-Done Ranking:** Promotes downloads that will finish within `NEARLY_DONE_MINUTES`, followed by Prefetcharr early-season items, then episode 1s, episode 2s, movies, episode 3+, and season packs.
+* **Episode-First & Nearly-Done Ranking:** Promotes downloads that will finish within `NEARLY_DONE_MINUTES`, followed by Prefetcharr targets, then episode 1s, episode 2s, movies, episode 3+, and season packs.
 * **Batch Ramp-Up & Manual Pause Respect:** Starts large new batches `RAMP_STEP` torrents at a time while the budget is underused, tags held torrents with `throttlarr-held`, and leaves manually paused torrents untouched.
-* **Prefetcharr Integration:** Reads recent Prefetcharr `Searching season num=N` log lines and boosts episode 1, episode 2, and the season pack for that searched season.
+* **Prefetcharr Integration:** Reads recent Prefetcharr `Searching season num=N` and `Searching episodes` log lines and boosts the next `PREFETCHARR_PREFETCH_NUM` upcoming episodes (and the season pack for season searches). Set `PREFETCHARR_PREFETCH_NUM` to match Prefetcharr's `prefetch_num` to speed along every prefetched episode.
 * **Dual-Client Sharing & SABnzbd Probe:** Splits the combined bandwidth budget between qBittorrent and SABnzbd, syncs queue order on both clients, and probes whether capping qBittorrent unlocks higher SABnzbd throughput.
 * **Read-Only API & Healthcheck:** Exposes an optional token-authenticated `/api/downloads` JSON snapshot and an unauthenticated `/health` endpoint.
 * **Multi-Server Scale:** Supports any number of Plex, Jellyfin, and Emby instances aggregated through a single Tracearr deployment.
@@ -56,7 +56,7 @@ Lower bandwidth budgets take effect immediately when playback starts so streams 
 Completed downloads and manually paused items are excluded; everything else stays managed until it finishes:
 
 1. **Nearly done:** Downloads estimated to finish within `NEARLY_DONE_MINUTES` (default `5`) at their recent speed (best EWMA smoothed speed in the last 10 minutes), soonest first. Dead downloads never qualify, and hysteresis keeps items in this tier until their estimate exceeds twice the threshold.
-2. **Prefetcharr targets:** Episode 1, episode 2, and the season pack of a season matched in a recent (6-hour) Prefetcharr `Searching season num=N` log line.
+2. **Prefetcharr targets:** The next `PREFETCHARR_PREFETCH_NUM` (default `2`) upcoming episodes (ordered by episode number) and, for season searches, the season pack matched in recent (6-hour) Prefetcharr `Searching season num=N` or `Searching episodes` log lines. Set `PREFETCHARR_PREFETCH_NUM` to match Prefetcharr's `prefetch_num` setting if you want Throttlarr to prioritize all prefetched episodes.
 3. **Normal order (buckets):** Episode 1 of every show -> Episode 2 of every show -> Movies -> Episode 3, 4, ... -> Season packs. Within a bucket, fewer bytes remaining ranks first, with a 10% tie margin so closely matched downloads do not swap every cycle. Magnets without resolved metadata rank last within their bucket and never count as nearly done.
 4. **Ties:** Queue age (`added_on`), source (`qbit` / `sab`), then item ID.
 
@@ -140,7 +140,9 @@ For the canonical specification, see [docs/queue-priority.md](docs/queue-priorit
          - RAMP_INTERVAL_SECONDS=120
 
          # Prefetcharr log integration (optional — uncomment with the volume mount below)
+         # Match PREFETCHARR_PREFETCH_NUM to Prefetcharr's prefetch_num to prioritize all prefetched episodes
          # - PREFETCHARR_LOGS_DIR=/prefetcharr_logs
+         # - PREFETCHARR_PREFETCH_NUM=2
 
          # Optional read-only /api/downloads endpoint and diagnostic logging
          - THROTTLARR_API_TOKEN=${THROTTLARR_API_TOKEN:-}
@@ -189,6 +191,7 @@ For the canonical specification, see [docs/queue-priority.md](docs/queue-priorit
 | `RAMP_STEP` | `3` | Integer (`>= 1`) | Max new or held torrents started per ramp interval |
 | `RAMP_INTERVAL_SECONDS` | `120` | Seconds (`>= 20`) | Minimum interval between batch ramp-up steps |
 | `PREFETCHARR_LOGS_DIR` | `""` (disabled) | Container path | Mounted Prefetcharr log directory scanned once per minute |
+| `PREFETCHARR_PREFETCH_NUM` | `2` | Integer (`>= 1`) | Upcoming episodes per prefetched show to prioritize; set this to match Prefetcharr's `prefetch_num` to speed along all prefetches |
 | `THROTTLARR_API_TOKEN` | `""` (disabled) | String | Secret sent via `X-Throttlarr-Token` to enable `GET /api/downloads` |
 | `QUEUE_DIAGNOSTICS` | `0` | `0` / `1` (`true`/`yes`/`on`) | Logs up to 12 `[QUEUE]` diagnostic rows with titles per rebalance |
 | `TZ` | `UTC` | IANA timezone | Container timezone used by Docker Compose |

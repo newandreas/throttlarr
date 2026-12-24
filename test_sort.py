@@ -79,6 +79,7 @@ class RebalanceHarness:
         self.actions = []
         self.limits = []
         self.orders = []
+        self.sab_orders = []
         self.status_tags = []
         self.output = StringIO()
         self.qbt_down = False
@@ -131,7 +132,7 @@ class RebalanceHarness:
             patch.object(app, "qbt_get_downloads", side_effect=lambda: None if self.qbt_down else [dict(i) for i in self.items if i["source"] == "qbit"]),
             patch.object(app, "sab_get_downloads", side_effect=lambda: [dict(i) for i in self.items if i["source"] == "sab"]),
             patch.object(app, "qbt_sync_queue_order", side_effect=lambda order: self.orders.append(names(order)) or True),
-            patch.object(app, "sab_sync_queue_order"),
+            patch.object(app, "sab_sync_queue_order", side_effect=lambda order: self.sab_orders.append(names([i for i in order if i["source"] == "sab"]))),
             patch.object(app, "apply_rate_limits"),
             patch.object(app, "get_effective_total_speed", return_value=self.stage_limit),
             patch.object(app, "throttle_level", throttle_level),
@@ -157,7 +158,7 @@ class RebalanceHarness:
 
 
 class PrefetcharrTests(unittest.TestCase):
-    def test_prefetch_log_records_searched_season_not_watched_season(self):
+    def test_prefetch_log_records_season_and_episode_searches(self):
         now = datetime.now(timezone.utc)
         stamp = lambda: now.isoformat(timespec="microseconds").replace("+00:00", "Z")
         lines = (
@@ -169,56 +170,131 @@ class PrefetcharrTests(unittest.TestCase):
             f'{stamp()}  INFO prefetcharr::process: title="Episode Search" now_playing=NowPlaying '
             '{ series: Tvdb(3), episode: 3, season: 4 }\n'
             f"{stamp()}  INFO prefetcharr::sonarr: Searching episodes episode_ids=[1, 2]\n"
+            f'{stamp()}  INFO prefetcharr::process: title="Marshals" now_playing=NowPlaying '
+            '{ series: Tvdb(4), episode: 1, season: 1 }\n'
+            f"{stamp()}  INFO prefetcharr::sonarr: Searching season num=1\n"
         )
 
         with TemporaryDirectory() as directory:
             Path(directory, "prefetcharr.log.2026-11-29").write_text(lines, encoding="utf-8")
             with (
                 patch.object(app, "PREFETCHARR_LOGS_DIR", directory),
+                patch.object(app, "PREFETCHARR_PREFETCH_NUM", 2),
                 patch.object(app, "last_prefetch_check", 0),
                 patch.object(app, "active_prefetch_shows", {}),
             ):
                 app.update_prefetch_shows()
 
-                self.assertEqual(app.active_prefetch_shows, {"superstore": 2})
+                self.assertEqual(
+                    app.active_prefetch_shows,
+                    {
+                        "superstore": {2: {1, 2, 999}},
+                        "episode search": {4: {4, 5}},
+                        "marshals": {1: {2, 3, 999}},
+                    },
+                )
 
-    def test_prefetch_log_ignores_old_searches_and_keeps_lowest_season(self):
+    def test_prefetch_log_ignores_old_searches_and_merges_seasons(self):
         now = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
         lines = [
-            '2026-11-29T10:00:00.1Z INFO title="Old Show" now_playing=x\n',
+            '2026-11-29T10:00:00.1Z INFO title="Old Show" now_playing=NowPlaying { episode: 1, season: 5 }\n',
             "2026-11-29T10:00:01.1Z INFO Searching season num=5\n",
+            "2026-11-29T10:00:02.1Z INFO Searching episodes episode_ids=[1, 2]\n",
             '2026-11-29T19:00:00.123456Z INFO title="My Show" now_playing=x\n',
             "2026-11-29T19:00:01.123456Z INFO Searching season num=3\n",
+            '2026-11-29T19:05:00Z INFO title="Missing Numbers" now_playing=x\n',
+            "2026-11-29T19:05:01Z INFO Searching episodes episode_ids=[9]\n",
             '2026-11-29T19:10:00Z INFO title="My Show" now_playing=x\n',
             "2026-11-29T19:10:01Z INFO Searching season num=2\n",
         ]
 
-        shows = app.parse_prefetch_log_lines(lines, now - app.PREFETCH_WINDOW)
+        shows = app.parse_prefetch_log_lines(lines, now - app.PREFETCH_WINDOW, prefetch_num=2)
 
-        self.assertEqual(shows, {"my show": 2})
+        self.assertEqual(shows, {"my show": {3: {1, 2, 999}, 2: {1, 2, 999}}})
+
+    def test_update_prefetch_shows_merges_across_multiple_log_files(self):
+        now = datetime.now(timezone.utc)
+        stamp = lambda: now.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        episodes_log = (
+            f'{stamp()}  INFO prefetcharr::process: title="Marshals" now_playing=NowPlaying '
+            '{ series: Tvdb(4), episode: 1, season: 1 }\n'
+            f"{stamp()}  INFO prefetcharr::sonarr: Searching episodes episode_ids=[10, 11]\n"
+        )
+        seasons_log = (
+            f'{stamp()}  INFO prefetcharr::process: title="Marshals" now_playing=NowPlaying '
+            '{ series: Tvdb(4), episode: 1, season: 1 }\n'
+            f"{stamp()}  INFO prefetcharr::sonarr: Searching season num=1\n"
+        )
+
+        with TemporaryDirectory() as directory:
+            ep_dir = Path(directory, "plex", "episodes")
+            se_dir = Path(directory, "plex", "seasons")
+            ep_dir.mkdir(parents=True)
+            se_dir.mkdir(parents=True)
+            (ep_dir / "prefetcharr.log.2026-12-24").write_text(episodes_log, encoding="utf-8")
+            (se_dir / "prefetcharr.log.2026-12-24").write_text(seasons_log, encoding="utf-8")
+            with (
+                patch.object(app, "PREFETCHARR_LOGS_DIR", directory),
+                patch.object(app, "PREFETCHARR_PREFETCH_NUM", 2),
+                patch.object(app, "last_prefetch_check", 0),
+                patch.object(app, "active_prefetch_shows", {}),
+            ):
+                app.update_prefetch_shows()
+                self.assertEqual(app.active_prefetch_shows, {"marshals": {1: {2, 3, 999}}})
+
+    def test_prefetch_num_controls_how_many_episodes_qualify(self):
+        now = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
+        lines = [
+            '2026-11-29T19:00:00Z INFO title="Marshals" now_playing=NowPlaying { episode: 1, season: 1 }\n',
+            "2026-11-29T19:00:01Z INFO Searching episodes episode_ids=[1, 2, 3]\n",
+            '2026-11-29T19:05:00Z INFO title="Superstore" now_playing=NowPlaying { episode: 10, season: 1 }\n',
+            "2026-11-29T19:05:01Z INFO Searching season num=2\n",
+            '2026-11-29T19:06:00Z INFO title="Same Season" now_playing=NowPlaying { episode: 2, season: 1 }\n',
+            "2026-11-29T19:06:01Z INFO Searching season num=1\n",
+        ]
+
+        shows_zero = app.parse_prefetch_log_lines(lines, now - app.PREFETCH_WINDOW, prefetch_num=0)
+        shows_three = app.parse_prefetch_log_lines(lines, now - app.PREFETCH_WINDOW, prefetch_num=3)
+
+        self.assertEqual(
+            shows_zero,
+            {"marshals": {1: {2}}, "superstore": {2: {1, 999}}, "same season": {1: {3, 999}}},
+        )
+        self.assertEqual(
+            shows_three,
+            {"marshals": {1: {2, 3, 4}}, "superstore": {2: {1, 2, 3, 999}}, "same season": {1: {3, 4, 5, 999}}},
+        )
 
     def test_prefetch_trigger_matches_season_and_episode_boundaries(self):
         episode_one = make_item("My Show S02E01", season=2, episode=1, is_tv=True)
         episode_two = make_item("My Show S02E02", season=2, episode=2, is_tv=True)
+        episode_three = make_item("My Show S02E03", season=2, episode=3, is_tv=True)
         later_episode = make_item("My Show S02E04", season=2, episode=4, is_tv=True)
         later_season = make_item("My Show S03E01", season=3, episode=1, is_tv=True)
         season_pack = make_item("My Show S02", season=2, episode=999, is_tv=True)
         other_show = make_item("Other Show S02E01", season=2, episode=1, is_tv=True)
 
-        trigger = {"my show": 2}
+        trigger = {"my show": {2: {1, 2, 999}}}
         self.assertTrue(app.is_prefetch_target(episode_one, trigger))
         self.assertTrue(app.is_prefetch_target(episode_two, trigger))
+        self.assertFalse(app.is_prefetch_target(episode_three, trigger))
         self.assertFalse(app.is_prefetch_target(later_episode, trigger))
         self.assertFalse(app.is_prefetch_target(later_season, trigger))
         self.assertTrue(app.is_prefetch_target(season_pack, trigger))
         self.assertFalse(app.is_prefetch_target(other_show, trigger))
 
+        episode_only_trigger = {"my show": {2: {2, 3}}}
+        self.assertFalse(app.is_prefetch_target(episode_one, episode_only_trigger))
+        self.assertTrue(app.is_prefetch_target(episode_two, episode_only_trigger))
+        self.assertTrue(app.is_prefetch_target(episode_three, episode_only_trigger))
+        self.assertFalse(app.is_prefetch_target(season_pack, episode_only_trigger))
+
     def test_prefetch_title_matching_ignores_punctuation(self):
         release = make_item("Married.at.First.Sight.AU.S12E01.1080p", season=12, episode=1, is_tv=True)
         apostrophe = make_item("Greys.Anatomy.S05E02.720p", season=5, episode=2, is_tv=True)
         shows = {
-            app.normalize_title("Married at First Sight (AU)"): 12,
-            app.normalize_title("Grey's Anatomy"): 5,
+            app.normalize_title("Married at First Sight (AU)"): {12: {1, 2, 999}},
+            app.normalize_title("Grey's Anatomy"): {5: {1, 2, 999}},
         }
 
         self.assertTrue(app.is_prefetch_target(release, shows))
@@ -289,12 +365,30 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(names(ranked), ["Other S02E07", "Show X S03E01", "Show Y S01E01"])
         self.assertEqual([item["queue_tier"] for item in ranked], ["nearly-done", "prefetch", "episode"])
 
-    def test_prefetch_orders_episode_one_episode_two_then_pack(self):
+    def test_prefetch_orders_episodes_ascending_then_pack(self):
         pack = make_item("Show S04", season=4, episode=999, is_tv=True, is_prefetch=True)
+        three = episode("Show", 4, 3, is_prefetch=True)
         two = episode("Show", 4, 2, is_prefetch=True)
         one = episode("Show", 4, 1, is_prefetch=True)
+        prev_season_finale = episode("Show", 3, 10, is_prefetch=True)
 
-        self.assertEqual(names(app.queue_priority_order([pack, two, one])), ["Show S04E01", "Show S04E02", "Show S04"])
+        self.assertEqual(
+            names(app.queue_priority_order([pack, three, two, one, prev_season_finale])),
+            ["Show S03E10", "Show S04E01", "Show S04E02", "Show S04E03", "Show S04"],
+        )
+
+    def test_prefetch_episode_three_outranks_season_pack_and_normal_e01_in_rebalance(self):
+        pack = make_item("Marshals S01", season=1, episode=999, is_tv=True, source="sab")
+        ep3 = episode("Marshals", 1, 3, source="sab")
+        other_e01 = episode("Other Show", 1, 1, source="sab")
+        harness = RebalanceHarness(
+            [pack, other_e01, ep3],
+            prefetch_shows={"marshals": {1: {2, 3, 999}}},
+        )
+
+        harness.cycle()
+
+        self.assertEqual(harness.sab_orders[-1], ["Marshals S01E03", "Marshals S01", "Other Show S01E01"])
 
     def test_close_bytes_left_keeps_previous_order(self):
         first = episode("Show A", 2, 1, completed=int(1.00 * GB))

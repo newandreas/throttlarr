@@ -4,12 +4,11 @@ Throttlarr coordinates media playback and background downloads.
 
 ## Language
 
-**Prefetched Season**:
-The season in a recent Prefetcharr `Searching season num=N` log line. Not the
-season being watched.
-
-**Early Season Items**:
-Episode 1, episode 2, or a season pack in the prefetched season.
+**Prefetcharr Target**:
+An upcoming episode (within `PREFETCHARR_PREFETCH_NUM` of the watched episode,
+or from episode 1 of a newly searched season) or a searched season pack matched
+by a recent Prefetcharr `Searching season num=N` or `Searching episodes` log
+line. A watched episode without a search does not qualify.
 
 **Season Pack**:
 A download that represents an entire season and therefore includes episode 1.
